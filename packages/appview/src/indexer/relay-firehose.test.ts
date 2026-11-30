@@ -69,11 +69,15 @@ describe("describeRelayError", () => {
     const err = Object.assign(new Error("parse failed", { cause: new Error("bad signature") }), {
       event: { repo: "did:plc:abc", seq: 42 },
     });
-    expect(describeRelayError(err)).toBe("parse failed cause=bad signature repo=did:plc:abc seq=42");
+    expect(describeRelayError(err)).toBe(
+      "parse failed cause=bad signature repo=did:plc:abc seq=42",
+    );
   });
 
   it("falls back to the bare message when there is no cause or event", () => {
     expect(describeRelayError(new Error("boom"))).toBe("boom");
-    expect(describeRelayError(new Error("boom", { cause: "a string" }))).toBe("boom cause=a string");
+    expect(describeRelayError(new Error("boom", { cause: "a string" }))).toBe(
+      "boom cause=a string",
+    );
   });
 });
