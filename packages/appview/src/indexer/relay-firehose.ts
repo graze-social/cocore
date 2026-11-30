@@ -93,6 +93,29 @@ export function superviseRelay<E>(
   );
 }
 
+/** One-line description of a per-event relay error. @atproto/sync wraps the
+ *  real failure (`cause`) in a generic "error in parsing and authenticating
+ *  firehose event", so logging `message` alone hides what actually went wrong
+ *  — the blind spot in the 2026-11-30 AppView OOM, where that line flooded the
+ *  log with no way to tell a bad signature from a failed DID lookup. Parse
+ *  errors also carry the raw event; include its repo + seq so a flood can be
+ *  attributed to specific repos. */
+export function describeRelayError(err: Error): string {
+  const parts = [err.message];
+  const cause = (err as { cause?: unknown }).cause;
+  if (cause !== undefined) {
+    const name = cause instanceof Error && cause.name !== "Error" ? `${cause.name}: ` : "";
+    parts.push(`cause=${name}${cause instanceof Error ? cause.message : String(cause)}`);
+  }
+  const event = (err as { event?: { repo?: unknown; did?: unknown; seq?: unknown } }).event;
+  if (event && typeof event === "object") {
+    const repo = event.repo ?? event.did;
+    if (typeof repo === "string") parts.push(`repo=${repo}`);
+    if (typeof event.seq === "number") parts.push(`seq=${event.seq}`);
+  }
+  return parts.join(" ");
+}
+
 // Record one relay liveness tick every Nth upstream event. The full
 // bsky.network firehose fires constantly, so a sampled counter stays cheap
 // while still dropping to zero the instant the feed dies — exactly what a
@@ -176,7 +199,7 @@ export class RelayFirehose {
         // keep consuming the stream.
         if (err instanceof FirehoseSubscriptionError) throw err;
         // eslint-disable-next-line no-console
-        console.error("relay-firehose error:", err.message);
+        console.error("relay-firehose error:", describeRelayError(err));
       },
     });
     void lastCursor;
