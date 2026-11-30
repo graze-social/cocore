@@ -170,6 +170,15 @@ export class RelayFirehose {
       runner: this.runner,
       unauthenticatedCommits: opts.unauthenticatedCommits ?? false,
       filterCollections: ALL_COLLECTIONS,
+      // Drop #identity events before @atproto/sync parses them. Parsing one
+      // resolves the DID document over the network (3s timeout) — for EVERY
+      // identity event on the whole relay, not just cocore repos — and we
+      // discard the result below. A bulk identity wave upstream on
+      // 2026-11-30 turned that into dozens of timed-out PLC lookups per
+      // second alongside a heap OOM every ~2.5h. #account and #sync stay on:
+      // they parse without network and are what keeps `lastEventAt` fresh
+      // (filtered commits never reach `handleEvent`).
+      excludeIdentity: true,
       handleEvent: async (evt: AtEvent) => {
         if (evt.event === "create" || evt.event === "update") {
           const commit = evt as AtCommitEvt;
