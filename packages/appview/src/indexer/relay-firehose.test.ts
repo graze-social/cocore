@@ -11,7 +11,7 @@
 import { describe, expect, it } from "vitest";
 import { Effect, Schedule } from "effect";
 
-import { RelayStreamEnded, superviseRelay } from "./relay-firehose.ts";
+import { RelayStreamEnded, describeRelayError, superviseRelay } from "./relay-firehose.ts";
 
 describe("superviseRelay", () => {
   it("reconnects after a CLEAN stream end (the bug: success used to stop the fiber)", async () => {
@@ -53,5 +53,27 @@ describe("superviseRelay", () => {
     );
     // initial + 2 retries = 3 terminated attempts, all clean ends.
     expect(ends).toEqual(["ended", "ended", "ended"]);
+  });
+});
+
+describe("describeRelayError", () => {
+  it("surfaces the wrapped cause, which @atproto/sync hides behind a generic message", () => {
+    const cause = new TypeError("fetch failed");
+    const err = new Error("error in parsing and authenticating firehose event", { cause });
+    expect(describeRelayError(err)).toBe(
+      "error in parsing and authenticating firehose event cause=TypeError: fetch failed",
+    );
+  });
+
+  it("attributes a parse error to the event's repo and seq", () => {
+    const err = Object.assign(new Error("parse failed", { cause: new Error("bad signature") }), {
+      event: { repo: "did:plc:abc", seq: 42 },
+    });
+    expect(describeRelayError(err)).toBe("parse failed cause=bad signature repo=did:plc:abc seq=42");
+  });
+
+  it("falls back to the bare message when there is no cause or event", () => {
+    expect(describeRelayError(new Error("boom"))).toBe("boom");
+    expect(describeRelayError(new Error("boom", { cause: "a string" }))).toBe("boom cause=a string");
   });
 });
