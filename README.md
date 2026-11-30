@@ -190,9 +190,9 @@ M1, `mlx_lm.server`, `llama-server` — run it yourself and **attach** it:
 mlx-community/Qwen3.6-35B-A3B-4bit = http://127.0.0.1:8024
 ```
 
-The agent proves the server answers, runs the same tool-calling canary it runs
-on vllm-mlx plus a structured-output canary, advertises only what passed, and
-proxies jobs to it. A model in the map is never also spawned under vllm-mlx,
+The agent proves the server answers, runs a tool-calling canary (forced, with
+an automatic-choice retry) plus a structured-output canary, advertises only
+what passed, and proxies jobs to it. A model in the map is never also spawned under vllm-mlx,
 and a machine whose every model is attached needs no Python at all. Attached
 engines are best-effort tier, exactly like the vllm-mlx child. Details, the
 admission gate that goes with it, and the mei recipe:
