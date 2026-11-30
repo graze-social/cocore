@@ -45,6 +45,8 @@ pub const HTTP_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// slice.
 pub const HTTP_STREAM_READ_POLL: Duration = Duration::from_secs(5);
 
+const MAX_UNPARSED_SSE_BYTES: usize = 1_048_576;
+
 /// A connected byte stream the client can drive. Implemented for the two
 /// transports we use; the socket-timeout setters are the only thing
 /// `Read + Write` doesn't already give us.
@@ -383,6 +385,7 @@ pub fn http_post_stream(
     path: &str,
     body: &[u8],
     start_in_reasoning: bool,
+    total_budget: Option<Duration>,
     on_delta: &mut dyn FnMut(DeltaChannel, &str) -> Result<()>,
 ) -> Result<(u64, u64)> {
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
@@ -412,6 +415,9 @@ pub fn http_post_stream(
     let mut meaningful_stream_started = false;
 
     loop {
+        if total_budget.is_some_and(|budget| started.elapsed() > budget) {
+            bail!("engine stream exceeded its time budget");
+        }
         let n = match stream.read(&mut read_buf) {
             Ok(0) => break,
             Ok(n) => n,
@@ -443,6 +449,9 @@ pub fn http_post_stream(
 
         if header_end.is_none() {
             buf.extend_from_slice(&read_buf[..n]);
+            if buf.len() > MAX_UNPARSED_SSE_BYTES {
+                bail!("engine response headers exceeded the buffer cap");
+            }
             if let Some(end) = find_header_end(&buf) {
                 let headers = &buf[..end.saturating_sub(4)];
                 let status = parse_http_status(headers)?;
@@ -465,8 +474,14 @@ pub fn http_post_stream(
             }
         } else if chunked {
             dechunker.feed(&read_buf[..n], &mut sse_body);
+            if dechunker.pending.len() > MAX_UNPARSED_SSE_BYTES {
+                bail!("engine stream exceeded the dechunk buffer cap");
+            }
         } else {
             sse_body.extend_from_slice(&read_buf[..n]);
+        }
+        if sse_body.len().saturating_sub(body_cursor) > MAX_UNPARSED_SSE_BYTES {
+            bail!("engine stream exceeded the unparsed SSE buffer cap");
         }
 
         let emitted_delta = process_sse_buffer(
@@ -478,8 +493,6 @@ pub fn http_post_stream(
         )?;
         if emitted_delta {
             meaningful_stream_started = true;
-        }
-        if meaningful_stream_started {
             last_progress = read_at;
         }
     }
@@ -695,12 +708,12 @@ pub fn structured_output_canary_body(model: &str) -> serde_json::Value {
 /// Passing = the whole `message.content` parses as a JSON object whose
 /// `status` is exactly `"ok"` and which has no other keys.
 pub fn structured_output_canary_passed(resp: &serde_json::Value) -> bool {
-    let Some(content) = resp
-        .pointer("/choices/0/message/content")
+    resp.pointer("/choices/0/message/content")
         .and_then(|v| v.as_str())
-    else {
-        return false;
-    };
+        .is_some_and(structured_output_canary_content_passed)
+}
+
+pub(crate) fn structured_output_canary_content_passed(content: &str) -> bool {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(content.trim()) else {
         return false;
     };
@@ -708,6 +721,28 @@ pub fn structured_output_canary_passed(resp: &serde_json::Value) -> bool {
         return false;
     };
     obj.len() == 1 && obj.get("status").and_then(|s| s.as_str()) == Some("ok")
+}
+
+pub(crate) fn structured_output_canary_truncated(resp: &serde_json::Value) -> bool {
+    resp.pointer("/choices/0/finish_reason")
+        .and_then(|v| v.as_str())
+        == Some("length")
+}
+
+pub(crate) fn structured_output_canary_has_reasoning_field(resp: &serde_json::Value) -> bool {
+    ["reasoning_content", "reasoning"].iter().any(|field| {
+        resp.pointer(&format!("/choices/0/message/{field}"))
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.is_empty())
+    })
+}
+
+pub(crate) fn structured_output_canary_retry_body(model: &str) -> serde_json::Value {
+    let mut body = structured_output_canary_body(model);
+    body["max_tokens"] = serde_json::json!(8192);
+    body["stream"] = serde_json::json!(true);
+    request_stream_usage(&mut body);
+    body
 }
 
 #[cfg(test)]
@@ -812,6 +847,53 @@ mod tests {
             body["response_format"]["json_schema"]["schema"]["required"][0],
             "status"
         );
+        assert_eq!(body["model"], "m");
+    }
+
+    #[test]
+    fn structured_output_canary_detects_length_truncation() {
+        assert!(structured_output_canary_truncated(&serde_json::json!({
+            "choices": [{ "finish_reason": "length" }]
+        })));
+        assert!(!structured_output_canary_truncated(&serde_json::json!({
+            "choices": [{ "finish_reason": "stop" }]
+        })));
+        assert!(!structured_output_canary_truncated(
+            &serde_json::json!({ "choices": [] })
+        ));
+    }
+
+    #[test]
+    fn structured_output_canary_detects_a_separate_reasoning_field() {
+        assert!(structured_output_canary_has_reasoning_field(
+            &serde_json::json!({
+                "choices": [{ "message": { "content": "", "reasoning_content": "thinking" } }]
+            })
+        ));
+        assert!(structured_output_canary_has_reasoning_field(
+            &serde_json::json!({
+                "choices": [{ "message": { "content": "", "reasoning": "thinking" } }]
+            })
+        ));
+        assert!(!structured_output_canary_has_reasoning_field(
+            &serde_json::json!({
+                "choices": [{ "message": { "content": "", "reasoning_content": "" } }]
+            })
+        ));
+        assert!(!structured_output_canary_has_reasoning_field(
+            &serde_json::json!({
+                "choices": [{ "message": { "content": "" } }]
+            })
+        ));
+    }
+
+    #[test]
+    fn structured_output_canary_retry_body_streams_with_a_larger_budget() {
+        let body = structured_output_canary_retry_body("m");
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["stream_options"]["include_usage"], true);
+        assert_eq!(body["max_tokens"], 8192);
+        assert_eq!(body["response_format"]["type"], "json_schema");
         assert_eq!(body["model"], "m");
     }
 }
