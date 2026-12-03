@@ -52,8 +52,10 @@ use zeroize::Zeroizing;
 
 use crate::engines::openai_http::{
     self, build_chat_body, http_post, http_post_stream, parse_once_response, probe_models_ready,
-    request_stream_usage, structured_output_canary_body, structured_output_canary_passed,
-    tool_canary_body, tool_canary_passed,
+    request_stream_usage, structured_output_canary_body, structured_output_canary_content_passed,
+    structured_output_canary_has_reasoning_field, structured_output_canary_passed,
+    structured_output_canary_retry_body, structured_output_canary_truncated, tool_canary_body,
+    tool_canary_passed,
 };
 use crate::engines::{
     model_prefills_think, DeltaChannel, Engine, EngineRejection, GenerateRequest, GenerateResponse,
@@ -61,6 +63,7 @@ use crate::engines::{
 
 /// Dial timeout for every connection to the attached server.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const CANARY_RETRY_DEADLINE: Duration = Duration::from_secs(900);
 
 /// How long `start()` waits for the server to answer `GET /v1/models`
 /// before giving up on the model for this serve. A native server loading a
@@ -441,26 +444,80 @@ impl AttachedEngine {
                 Err(_) => return false,
             },
         );
-        match self.post("/v1/chat/completions", &body).and_then(|bytes| {
+        let resp = match self.post("/v1/chat/completions", &body).and_then(|bytes| {
             serde_json::from_slice::<serde_json::Value>(&bytes).map_err(Into::into)
         }) {
-            Ok(resp) => {
-                let ok = structured_output_canary_passed(&resp);
-                if ok {
-                    tracing::info!(model = %self.model_id, "attached engine structured-output canary passed");
-                } else {
-                    tracing::warn!(
-                        model = %self.model_id,
-                        "attached engine ignored or failed response_format json_schema; structured-output jobs will be refused for this model"
-                    );
-                }
-                ok
-            }
+            Ok(resp) => resp,
             Err(e) => {
                 tracing::warn!(model = %self.model_id, error = %e, "attached engine structured-output canary errored; not advertising structured output");
-                false
+                return false;
+            }
+        };
+        if structured_output_canary_passed(&resp) {
+            tracing::info!(model = %self.model_id, "attached engine structured-output canary passed");
+            return true;
+        }
+        if !structured_output_canary_truncated(&resp) {
+            tracing::warn!(
+                model = %self.model_id,
+                "attached engine ignored or failed response_format json_schema; structured-output jobs will be refused for this model"
+            );
+            return false;
+        }
+        let start_in_reasoning = model_prefills_think(&self.model_id)
+            && !structured_output_canary_has_reasoning_field(&resp);
+        if self.run_structured_output_canary_retry(start_in_reasoning) {
+            tracing::info!(model = %self.model_id, "attached engine structured-output canary passed after a truncation retry");
+            return true;
+        }
+        tracing::warn!(
+            model = %self.model_id,
+            "attached engine did not return the schema object on a truncation retry; structured-output jobs will be refused for this model"
+        );
+        false
+    }
+
+    fn run_structured_output_canary_retry(&self, start_in_reasoning: bool) -> bool {
+        let body = Zeroizing::new(
+            match serde_json::to_vec(&structured_output_canary_retry_body(&self.model_id)) {
+                Ok(b) => b,
+                Err(_) => return false,
+            },
+        );
+        let Ok(mut stream) = self.connect() else {
+            tracing::warn!(model = %self.model_id, "attached engine structured-output canary retry could not connect");
+            return false;
+        };
+        let mut content = String::new();
+        let posted = http_post_stream(
+            &mut stream,
+            &self.target.host_header(),
+            &self.target.path("/v1/chat/completions"),
+            &body,
+            start_in_reasoning,
+            Some(CANARY_RETRY_DEADLINE),
+            &mut |channel, text| {
+                if channel == DeltaChannel::Content {
+                    if content.len() + text.len() > 1_048_576 {
+                        bail!("streaming retry exceeded the content cap");
+                    }
+                    content.push_str(text);
+                }
+                Ok(())
+            },
+        );
+        if structured_output_canary_content_passed(&content) {
+            return true;
+        }
+        match posted {
+            Ok(_) => {
+                tracing::warn!(model = %self.model_id, "attached engine streaming retry did not return the schema object");
+            }
+            Err(e) => {
+                tracing::warn!(model = %self.model_id, error = %e, "attached engine structured-output canary streaming retry errored");
             }
         }
+        false
     }
 
     pub fn verified_tool_calls(&self) -> bool {
@@ -550,6 +607,7 @@ impl Engine for AttachedEngine {
             &self.target.path("/v1/chat/completions"),
             &body_bytes,
             model_prefills_think(&request.model),
+            None,
             on_delta,
         )?;
         Ok(GenerateResponse {
@@ -670,6 +728,10 @@ mod tests {
         Honour,
         /// Ignore it and answer in prose, like mei ≤ 0.5.0.
         Ignore,
+        Truncate,
+        TruncateProse,
+        TruncateSeparated,
+        TruncateInline,
     }
 
     struct FakeServer {
@@ -767,8 +829,58 @@ mod tests {
                         SchemaMode::Ignore => {
                             r#"{"choices":[{"message":{"role":"assistant","content":"Hello there! I'm doing wonderfully today, thank you for asking."},"finish_reason":"stop"}],"usage":{"prompt_tokens":30,"completion_tokens":14}}"#
                         }
+                        SchemaMode::Truncate
+                        | SchemaMode::TruncateProse
+                        | SchemaMode::TruncateInline => {
+                            r#"{"choices":[{"message":{"role":"assistant","content":""},"finish_reason":"length"}],"usage":{"prompt_tokens":30,"completion_tokens":64}}"#
+                        }
+                        SchemaMode::TruncateSeparated => {
+                            r#"{"choices":[{"message":{"role":"assistant","content":"","reasoning_content":"thinking"},"finish_reason":"length"}],"usage":{"prompt_tokens":30,"completion_tokens":64}}"#
+                        }
                     };
                     write_json(&mut stream, 200, reply);
+                    continue;
+                }
+                if req.get("response_format").is_some() && streaming {
+                    assert_eq!(
+                        req["stream_options"]["include_usage"],
+                        serde_json::json!(true)
+                    );
+                    if matches!(
+                        mode,
+                        SchemaMode::Truncate
+                            | SchemaMode::TruncateProse
+                            | SchemaMode::TruncateSeparated
+                            | SchemaMode::TruncateInline
+                    ) {
+                        assert_eq!(req["max_tokens"], serde_json::json!(8192));
+                    }
+                    let content = match mode {
+                        SchemaMode::Honour
+                        | SchemaMode::Truncate
+                        | SchemaMode::TruncateSeparated => "{\"status\":\"ok\"}",
+                        SchemaMode::TruncateInline => "</think>{\"status\":\"ok\"}",
+                        _ => "Hello",
+                    };
+                    let chunks = [
+                        r#"{"choices":[{"delta":{"reasoning_content":"thinking..."}}]}"#
+                            .to_string(),
+                        serde_json::json!({"choices":[{"delta":{"content":content}}]}).to_string(),
+                        r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#.to_string(),
+                        r#"{"choices":[],"usage":{"prompt_tokens":30,"completion_tokens":6}}"#
+                            .to_string(),
+                        "[DONE]".to_string(),
+                    ];
+                    stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+                        .unwrap();
+                    for c in chunks {
+                        let frame = format!("data: {c}\n\n");
+                        stream
+                            .write_all(format!("{:x}\r\n{frame}\r\n", frame.len()).as_bytes())
+                            .unwrap();
+                    }
+                    stream.write_all(b"0\r\n\r\n").unwrap();
                     continue;
                 }
                 if streaming {
@@ -815,8 +927,12 @@ mod tests {
     }
 
     fn engine_for(server: &FakeServer) -> AttachedEngine {
+        engine_for_named(server, "m")
+    }
+
+    fn engine_for_named(server: &FakeServer, model: &str) -> AttachedEngine {
         AttachedEngine::new(
-            "m",
+            model,
             AttachedTarget::parse(&format!("http://127.0.0.1:{}", server.port)).unwrap(),
         )
     }
@@ -854,6 +970,43 @@ mod tests {
         engine.start().unwrap();
         assert!(!engine.verified_tool_calls());
         assert!(!engine.verified_structured_output());
+        assert_eq!(server.requests.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn structured_canary_retries_streaming_after_length_truncation() {
+        let server = spawn_server(SchemaMode::Truncate, true);
+        let engine = engine_for(&server);
+        engine.start().unwrap();
+        assert!(engine.verified_structured_output());
+        assert_eq!(server.requests.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn structured_canary_stays_refused_when_the_retry_returns_prose() {
+        let server = spawn_server(SchemaMode::TruncateProse, true);
+        let engine = engine_for(&server);
+        engine.start().unwrap();
+        assert!(!engine.verified_structured_output());
+        assert_eq!(server.requests.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn structured_canary_retry_reads_content_when_reasoning_is_a_separate_field() {
+        let server = spawn_server(SchemaMode::TruncateSeparated, true);
+        let engine = engine_for_named(&server, "qwen3-thinking-test");
+        engine.start().unwrap();
+        assert!(engine.verified_structured_output());
+        assert_eq!(server.requests.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn structured_canary_retry_handles_inline_prefilled_reasoning() {
+        let server = spawn_server(SchemaMode::TruncateInline, true);
+        let engine = engine_for_named(&server, "qwen3-thinking-test");
+        engine.start().unwrap();
+        assert!(engine.verified_structured_output());
+        assert_eq!(server.requests.load(Ordering::SeqCst), 4);
     }
 
     #[test]

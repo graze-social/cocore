@@ -1070,6 +1070,7 @@ impl SubprocessEngine {
             path,
             body,
             start_in_reasoning,
+            None,
             on_delta,
         )
     }
