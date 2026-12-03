@@ -53,7 +53,7 @@ use zeroize::Zeroizing;
 use crate::engines::openai_http::{
     self, build_chat_body, http_post, http_post_stream, parse_once_response, probe_models_ready,
     request_stream_usage, structured_output_canary_body, structured_output_canary_passed,
-    tool_canary_body, tool_canary_passed,
+    tool_canary_body, tool_canary_body_auto, tool_canary_passed,
 };
 use crate::engines::{
     model_prefills_think, DeltaChannel, Engine, EngineRejection, GenerateRequest, GenerateResponse,
@@ -312,6 +312,7 @@ pub struct AttachedEngine {
     model_id: String,
     target: AttachedTarget,
     verified_tool_calls: Mutex<bool>,
+    forced_tool_choice_ok: Mutex<bool>,
     verified_structured_output: Mutex<bool>,
     ready_cache: Mutex<Option<(Instant, bool)>>,
 }
@@ -330,6 +331,7 @@ impl AttachedEngine {
             model_id,
             target,
             verified_tool_calls: Mutex::new(false),
+            forced_tool_choice_ok: Mutex::new(false),
             verified_structured_output: Mutex::new(false),
             ready_cache: Mutex::new(None),
         }
@@ -413,25 +415,76 @@ impl AttachedEngine {
     }
 
     fn run_tool_canary(&self) -> bool {
-        let body = Zeroizing::new(
-            match serde_json::to_vec(&tool_canary_body(&self.model_id)) {
-                Ok(b) => b,
-                Err(_) => return false,
-            },
-        );
-        match self.post("/v1/chat/completions", &body).and_then(|bytes| {
-            serde_json::from_slice::<serde_json::Value>(&bytes).map_err(Into::into)
-        }) {
-            Ok(resp) => {
-                let ok = tool_canary_passed(&resp);
-                tracing::info!(model = %self.model_id, passed = ok, "attached engine tool-calling canary");
-                ok
+        match self.post_tool_canary(tool_canary_body(&self.model_id)) {
+            Ok(true) => {
+                self.set_forced_tool_choice_ok(true);
+                tracing::info!(model = %self.model_id, "attached engine tool-calling canary passed");
+                return true;
+            }
+            Ok(false) => {
+                self.set_forced_tool_choice_ok(false);
+                tracing::warn!(model = %self.model_id, "attached engine tool-calling canary returned no report_status call; not advertising tool support");
+                return false;
+            }
+            Err(e) => {
+                tracing::info!(model = %self.model_id, error = %e, "attached engine forced tool_choice attempt errored; retrying with auto");
+            }
+        }
+        self.set_forced_tool_choice_ok(false);
+        match self.post_tool_canary(tool_canary_body_auto(&self.model_id)) {
+            Ok(true) => {
+                tracing::info!(model = %self.model_id, "attached engine tool-calling canary passed with tool_choice auto");
+                true
+            }
+            Ok(false) => {
+                tracing::warn!(model = %self.model_id, "attached engine tool-calling canary returned no report_status call with tool_choice auto; not advertising tool support");
+                false
             }
             Err(e) => {
                 tracing::warn!(model = %self.model_id, error = %e, "attached engine tool-calling canary failed; not advertising tool support");
                 false
             }
         }
+    }
+
+    fn set_forced_tool_choice_ok(&self, ok: bool) {
+        if let Ok(mut value) = self.forced_tool_choice_ok.lock() {
+            *value = ok;
+        }
+    }
+
+    fn forced_tool_choice_ok(&self) -> bool {
+        self.forced_tool_choice_ok
+            .lock()
+            .map(|value| *value)
+            .unwrap_or(false)
+    }
+
+    fn apply_tool_choice_fallback(&self, body: &mut serde_json::Value) {
+        if self.forced_tool_choice_ok() || !self.verified_tool_calls() {
+            return;
+        }
+        let Some(choice) = body.get("tool_choice").cloned() else {
+            return;
+        };
+        if choice == serde_json::json!("auto") {
+            return;
+        }
+        if choice == serde_json::json!("none") {
+            if let Some(object) = body.as_object_mut() {
+                object.remove("tools");
+                object.remove("tool_choice");
+            }
+            return;
+        }
+        body["tool_choice"] = serde_json::json!("auto");
+    }
+
+    fn post_tool_canary(&self, body: serde_json::Value) -> Result<bool> {
+        let body = Zeroizing::new(serde_json::to_vec(&body)?);
+        let bytes = self.post("/v1/chat/completions", &body)?;
+        let resp: serde_json::Value = serde_json::from_slice(&bytes)?;
+        Ok(tool_canary_passed(&resp))
     }
 
     fn run_structured_output_canary(&self) -> bool {
@@ -528,7 +581,8 @@ impl Engine for AttachedEngine {
 
     fn generate_once(&self, request: &GenerateRequest) -> Result<GenerateResponse> {
         self.check_structured_output(request)?;
-        let body = build_chat_body(request, false)?;
+        let mut body = build_chat_body(request, false)?;
+        self.apply_tool_choice_fallback(&mut body);
         let body_bytes = Zeroizing::new(serde_json::to_vec(&body)?);
         let resp_bytes = self.post("/v1/chat/completions", &body_bytes)?;
         parse_once_response(&resp_bytes)
@@ -541,6 +595,7 @@ impl Engine for AttachedEngine {
     ) -> Result<GenerateResponse> {
         self.check_structured_output(request)?;
         let mut body = build_chat_body(request, true)?;
+        self.apply_tool_choice_fallback(&mut body);
         request_stream_usage(&mut body);
         let body_bytes = Zeroizing::new(serde_json::to_vec(&body)?);
         let mut stream = self.connect()?;
@@ -724,6 +779,19 @@ mod tests {
     }
 
     fn spawn_server(mode: SchemaMode, tools_ok: bool) -> FakeServer {
+        spawn_server_with_forced(mode, tools_ok, true)
+    }
+
+    fn spawn_server_with_forced(mode: SchemaMode, tools_ok: bool, forced_ok: bool) -> FakeServer {
+        spawn_server_full(mode, tools_ok, forced_ok, false)
+    }
+
+    fn spawn_server_full(
+        mode: SchemaMode,
+        tools_ok: bool,
+        forced_ok: bool,
+        auto_tools_error: bool,
+    ) -> FakeServer {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let requests = Arc::new(AtomicUsize::new(0));
@@ -751,12 +819,67 @@ mod tests {
                 let req: serde_json::Value = serde_json::from_slice(&body).unwrap();
                 let streaming = req["stream"].as_bool().unwrap_or(false);
                 if req.get("tool_choice").is_some() && !streaming {
+                    if !forced_ok && req["tool_choice"].is_object() {
+                        write_json(
+                            &mut stream,
+                            400,
+                            r#"{"error":{"message":"only automatic tool choice is supported"}}"#,
+                        );
+                        continue;
+                    }
+                    if auto_tools_error && !req["tool_choice"].is_object() {
+                        write_json(
+                            &mut stream,
+                            500,
+                            r#"{"error":{"message":"inference failed"}}"#,
+                        );
+                        continue;
+                    }
                     let reply = if tools_ok {
                         r#"{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"report_status","arguments":"{\"status\":\"ok\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":20,"completion_tokens":5}}"#
                     } else {
                         r#"{"choices":[{"message":{"role":"assistant","content":"I would call report_status here."},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":8}}"#
                     };
                     write_json(&mut stream, 200, reply);
+                    continue;
+                }
+                if req.get("tools").is_some() && streaming {
+                    if !forced_ok && req["tool_choice"].is_object() {
+                        write_json(
+                            &mut stream,
+                            400,
+                            r#"{"error":{"message":"only automatic tool choice is supported"}}"#,
+                        );
+                        continue;
+                    }
+                    if auto_tools_error && !req["tool_choice"].is_object() {
+                        write_json(
+                            &mut stream,
+                            500,
+                            r#"{"error":{"message":"inference failed"}}"#,
+                        );
+                        continue;
+                    }
+                    let chunks = [
+                        r#"{"choices":[{"delta":{"role":"assistant","content":""}}]}"#
+                            .to_string(),
+                        r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"report_status","arguments":""}}]}}]}"#.to_string(),
+                        r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"status\":\"ok\"}"}}]}}]}"#.to_string(),
+                        r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#.to_string(),
+                        r#"{"choices":[],"usage":{"prompt_tokens":20,"completion_tokens":5}}"#
+                            .to_string(),
+                        "[DONE]".to_string(),
+                    ];
+                    stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+                        .unwrap();
+                    for c in chunks {
+                        let frame = format!("data: {c}\n\n");
+                        stream
+                            .write_all(format!("{:x}\r\n{frame}\r\n", frame.len()).as_bytes())
+                            .unwrap();
+                    }
+                    stream.write_all(b"0\r\n\r\n").unwrap();
                     continue;
                 }
                 if req.get("response_format").is_some() && !streaming {
@@ -835,6 +958,29 @@ mod tests {
         }
     }
 
+    fn tool_request() -> GenerateRequest {
+        let mut request = req(false);
+        request.tools = Some(serde_json::json!([
+            {
+                "type": "function",
+                "function": {
+                    "name": "report_status",
+                    "description": "Report status.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": { "status": { "type": "string" } },
+                        "required": ["status"],
+                        "additionalProperties": false
+                    }
+                }
+            }
+        ]));
+        request.tool_choice = Some(
+            serde_json::json!({ "type": "function", "function": { "name": "report_status" } }),
+        );
+        request
+    }
+
     #[test]
     fn start_probes_ready_and_runs_both_canaries() {
         let server = spawn_server(SchemaMode::Honour, true);
@@ -854,6 +1000,102 @@ mod tests {
         engine.start().unwrap();
         assert!(!engine.verified_tool_calls());
         assert!(!engine.verified_structured_output());
+        assert_eq!(server.requests.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn tool_canary_falls_back_to_auto_when_forced_choice_is_rejected() {
+        let server = spawn_server_with_forced(SchemaMode::Honour, true, false);
+        let engine = engine_for(&server);
+        engine.start().unwrap();
+        assert!(engine.verified_tool_calls());
+        assert_eq!(server.requests.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn tool_canary_stays_unadvertised_when_auto_returns_prose() {
+        let server = spawn_server_with_forced(SchemaMode::Honour, false, false);
+        let engine = engine_for(&server);
+        engine.start().unwrap();
+        assert!(!engine.verified_tool_calls());
+        assert_eq!(server.requests.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn tool_canary_stays_unadvertised_when_auto_errors() {
+        let server = spawn_server_full(SchemaMode::Honour, true, false, true);
+        let engine = engine_for(&server);
+        engine.start().unwrap();
+        assert!(!engine.verified_tool_calls());
+        assert_eq!(server.requests.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn tool_choice_fallback_rewrites_only_for_auto_verified_engines() {
+        let server = spawn_server(SchemaMode::Honour, true);
+        let engine = engine_for(&server);
+        *engine.verified_tool_calls.lock().unwrap() = true;
+        engine.set_forced_tool_choice_ok(false);
+
+        for choice in [
+            serde_json::json!({ "type": "function", "function": { "name": "x" } }),
+            serde_json::json!("required"),
+            serde_json::json!("any"),
+        ] {
+            let mut body = serde_json::json!({ "tools": [{}], "tool_choice": choice });
+            engine.apply_tool_choice_fallback(&mut body);
+            assert_eq!(body["tool_choice"], "auto");
+        }
+
+        let mut none = serde_json::json!({ "tools": [{}], "tool_choice": "none" });
+        engine.apply_tool_choice_fallback(&mut none);
+        assert!(none.get("tools").is_none());
+        assert!(none.get("tool_choice").is_none());
+
+        let mut auto = serde_json::json!({ "tools": [{}], "tool_choice": "auto" });
+        engine.apply_tool_choice_fallback(&mut auto);
+        assert_eq!(auto["tool_choice"], "auto");
+
+        let mut absent = serde_json::json!({ "tools": [{}] });
+        engine.apply_tool_choice_fallback(&mut absent);
+        assert!(absent.get("tool_choice").is_none());
+
+        engine.set_forced_tool_choice_ok(true);
+        let mut forced_ok = serde_json::json!({ "tools": [{}], "tool_choice": "required" });
+        engine.apply_tool_choice_fallback(&mut forced_ok);
+        assert_eq!(forced_ok["tool_choice"], "required");
+
+        engine.set_forced_tool_choice_ok(false);
+        *engine.verified_tool_calls.lock().unwrap() = false;
+        let mut unverified = serde_json::json!({ "tools": [{}], "tool_choice": "required" });
+        engine.apply_tool_choice_fallback(&mut unverified);
+        assert_eq!(unverified["tool_choice"], "required");
+    }
+
+    #[test]
+    fn forced_tool_choice_jobs_are_downgraded_when_the_server_rejects_them() {
+        let server = spawn_server_with_forced(SchemaMode::Honour, true, false);
+        let engine = engine_for(&server);
+        engine.start().unwrap();
+        let mut got = Vec::new();
+        engine
+            .generate_stream(&tool_request(), &mut |channel, text| {
+                got.push((channel, text.to_string()));
+                Ok(())
+            })
+            .unwrap();
+        assert!(got
+            .iter()
+            .any(|(channel, text)| *channel == DeltaChannel::ToolCall
+                && text.contains("report_status")));
+    }
+
+    #[test]
+    fn forced_tool_choice_once_jobs_are_downgraded_when_the_server_rejects_them() {
+        let server = spawn_server_with_forced(SchemaMode::Honour, true, false);
+        let engine = engine_for(&server);
+        engine.start().unwrap();
+        engine.generate_once(&tool_request()).unwrap();
     }
 
     #[test]

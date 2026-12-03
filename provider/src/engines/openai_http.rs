@@ -602,6 +602,25 @@ pub fn parse_once_response(resp_bytes: &[u8]) -> Result<GenerateResponse> {
 /// Forced-function-call request. Passing requires an actual OpenAI-style
 /// `message.tool_calls` reply naming `report_status` with `{"status":"ok"}`.
 pub fn tool_canary_body(model: &str) -> serde_json::Value {
+    tool_canary_body_with_choice(
+        model,
+        serde_json::json!({ "type": "function", "function": { "name": "report_status" } }),
+    )
+}
+
+pub(crate) fn tool_canary_body_auto(model: &str) -> serde_json::Value {
+    let mut body = tool_canary_body_with_choice(model, serde_json::json!("auto"));
+    if let Some(messages) = body["messages"].as_array_mut() {
+        for message in messages {
+            if message["role"] == "system" {
+                message["content"] = serde_json::json!("You are a helpful assistant.");
+            }
+        }
+    }
+    body
+}
+
+fn tool_canary_body_with_choice(model: &str, tool_choice: serde_json::Value) -> serde_json::Value {
     serde_json::json!({
         "model": model,
         "messages": [
@@ -632,7 +651,7 @@ pub fn tool_canary_body(model: &str) -> serde_json::Value {
                 }
             }
         ],
-        "tool_choice": { "type": "function", "function": { "name": "report_status" } },
+        "tool_choice": tool_choice,
         "max_tokens": 96,
         "temperature": 0,
     })
@@ -772,6 +791,22 @@ mod tests {
 
     fn so_response(content: &str) -> serde_json::Value {
         serde_json::json!({ "choices": [{ "message": { "role": "assistant", "content": content } }] })
+    }
+
+    #[test]
+    fn tool_canary_auto_body_uses_automatic_choice() {
+        let body = tool_canary_body_auto("m");
+        assert_eq!(body["tool_choice"], "auto");
+        assert_eq!(body["tools"][0]["function"]["name"], "report_status");
+        assert_eq!(body["max_tokens"], tool_canary_body("m")["max_tokens"]);
+        assert_eq!(body["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(body["messages"][0]["role"], "system");
+        assert_eq!(
+            body["messages"][0]["content"],
+            "You are a helpful assistant."
+        );
+        assert_eq!(body["messages"][1]["role"], "user");
+        assert_eq!(body["model"], "m");
     }
 
     #[test]

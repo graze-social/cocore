@@ -55,9 +55,15 @@ Rules:
    tick re-probes like any engine; a server that goes away is de-advertised
    within a tick instead of sinking jobs. The agent never starts or restarts
    the server: `restart()` is a re-probe.
-2. **Tool-calling canary.** The same forced `report_status` call the
-   vllm-mlx engine runs. Pass → the model is listed in `tool_call_models`
-   and receives jobs that carry `tools`.
+2. **Tool-calling canary.** A forced `report_status` call, as on vllm-mlx.
+   If that request errors — servers that reject forced `tool_choice` — one
+   retry with `tool_choice: "auto"` and the system message replaced by a
+   neutral prompt. Pass → the model is listed in `tool_call_models` and
+   receives jobs that carry `tools`. A neutral-prompt pass proves automatic
+   tool calling, not arbitrary client system prompts.
+   When only the auto probe passed, job requests with `required` or a named
+   function carry `tool_choice: "auto"`, omitted stays omitted, and `"none"`
+   is sent without `tools` or `tool_choice`.
 3. **Structured-output canary.** One `response_format: json_schema` request
    whose prompt begs for prose. A server that honours the schema can only
    answer `{"status":"ok"}`; a server that silently drops `response_format`
