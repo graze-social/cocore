@@ -633,7 +633,7 @@ pub fn tool_canary_body(model: &str) -> serde_json::Value {
             }
         ],
         "tool_choice": { "type": "function", "function": { "name": "report_status" } },
-        "max_tokens": 96,
+        "max_tokens": 2048,
         "temperature": 0,
     })
 }
@@ -687,7 +687,7 @@ pub fn structured_output_canary_body(model: &str) -> serde_json::Value {
                 }
             }
         },
-        "max_tokens": 64,
+        "max_tokens": 2048,
         "temperature": 0,
     })
 }
