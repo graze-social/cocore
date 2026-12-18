@@ -44,6 +44,11 @@ import { AppPasswordSession, createRecordViaSession } from "@cocore/exchange/app
 import { parsePrivateJwk, signRecord } from "@cocore/exchange/signing";
 import { TokenLedger, type TokenLedgerPolicy } from "@cocore/exchange/token-balance";
 import { startAutoresponder } from "./autorespond.ts";
+import {
+  describeExchangeAuthority,
+  gateExchangeCredentials,
+  resolveExchangeAuthority,
+} from "./exchange-authority.ts";
 import { createReceiptPipeline, type ReconcileOptions } from "./receipt-pipeline.ts";
 import { makePdsBackedResolver } from "./resolve-record.ts";
 import { closeServer, createShutdown } from "./shutdown.ts";
@@ -93,6 +98,14 @@ const CONFIG = Effect.runSync(
     exchangeIdentifier: Config.string("COCORE_EXCHANGE_IDENTIFIER").pipe(Config.option),
     exchangePdsUrl: Config.string("COCORE_EXCHANGE_PDS_URL").pipe(Config.option),
     exchangePrivateJwk: secretOption("COCORE_EXCHANGE_PRIVATE_KEY_JWK"),
+    // Which environment this is, and which one may act as the exchange. See
+    // exchange-authority.ts: the three exchange credentials above are only
+    // used when the two names match.
+    railwayEnvironmentName: Config.string("RAILWAY_ENVIRONMENT_NAME").pipe(Config.option),
+    cocoreEnvironment: Config.string("COCORE_ENVIRONMENT").pipe(Config.option),
+    exchangePublishEnvironment: Config.string("COCORE_EXCHANGE_PUBLISH_ENVIRONMENT").pipe(
+      Config.option,
+    ),
     feeBps: Config.integer("COCORE_FEE_BPS").pipe(Config.withDefault(500)),
     feeMinMinor: Config.integer("COCORE_FEE_MIN_MINOR").pipe(Config.withDefault(0)),
     feeCurrency: Config.string("COCORE_FEE_CURRENCY").pipe(Config.withDefault("CC")),
@@ -172,13 +185,30 @@ const AUTORESPOND_PROVIDER_DID = CONFIG.autorespondProviderDid;
 // we use in-process transports — fine for tests, useless in prod.
 // Kept Redacted (Option<Redacted<string>>); unwrapped only at the
 // transport/fetch boundary.
-const EXCHANGE_API_KEY = CONFIG.exchangeApiKey;
+//
+// The credentials pass through one gate first. A process that is not running
+// in the exchange's publish environment gets `None` for all three, whatever
+// its variables hold, and so takes the no-credentials path everywhere below:
+// in-memory settlements, no bootstrap records, no signing. This is the ONLY
+// place CONFIG's exchange credentials may be read (exchange-authority.test.ts
+// checks that), so a new write path cannot skip the gate by accident.
+const EXCHANGE_AUTHORITY = resolveExchangeAuthority({
+  railwayEnvironmentName: Option.getOrUndefined(CONFIG.railwayEnvironmentName),
+  cocoreEnvironment: Option.getOrUndefined(CONFIG.cocoreEnvironment),
+  publishEnvironment: Option.getOrUndefined(CONFIG.exchangePublishEnvironment),
+});
+const EXCHANGE_CREDENTIALS = gateExchangeCredentials(EXCHANGE_AUTHORITY, {
+  COCORE_EXCHANGE_API_KEY: CONFIG.exchangeApiKey,
+  COCORE_EXCHANGE_APP_PASSWORD: CONFIG.exchangeAppPassword,
+  COCORE_EXCHANGE_PRIVATE_KEY_JWK: CONFIG.exchangePrivateJwk,
+});
+const EXCHANGE_API_KEY = EXCHANGE_CREDENTIALS.credentials.COCORE_EXCHANGE_API_KEY;
 const EXCHANGE_API_BASE = CONFIG.exchangeApiBase;
-const EXCHANGE_APP_PASSWORD = CONFIG.exchangeAppPassword;
+const EXCHANGE_APP_PASSWORD = EXCHANGE_CREDENTIALS.credentials.COCORE_EXCHANGE_APP_PASSWORD;
 const EXCHANGE_IDENTIFIER = Option.getOrUndefined(CONFIG.exchangeIdentifier) ?? EXCHANGE_DID;
 const EXCHANGE_PDS_URL = Option.getOrUndefined(CONFIG.exchangePdsUrl);
 
-const EXCHANGE_PRIVATE_JWK = CONFIG.exchangePrivateJwk;
+const EXCHANGE_PRIVATE_JWK = EXCHANGE_CREDENTIALS.credentials.COCORE_EXCHANGE_PRIVATE_KEY_JWK;
 
 // Treasury fee in basis points routed to the treasury DID on every
 // receipt. Conservation 95/5: 500 bps = 5% to treasury, the rest
@@ -445,6 +475,9 @@ async function main() {
   // Created here so the exchange session, settlement transport, and dependency
   // resolver below all share one runtime.
   const runtime = makeRuntime({ serviceName: "cocore-services" });
+
+  // Say, on every boot, whether this process is acting as the exchange.
+  console.error(describeExchangeAuthority(EXCHANGE_AUTHORITY, EXCHANGE_CREDENTIALS.withheld));
 
   const exchangeApiKeyStr = Option.isSome(EXCHANGE_API_KEY)
     ? Redacted.value(EXCHANGE_API_KEY.value)
