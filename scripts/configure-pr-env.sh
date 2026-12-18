@@ -11,6 +11,9 @@
 # (`<service>-cocore-pr-<N>.up.railway.app`) and copies/fills the shared
 # secrets, then redeploys. Idempotent — safe to re-run on every push.
 #
+# It also REMOVES the exchange's own credentials from the clone (see "exchange
+# credentials" below): a preview must never be able to act as the exchange.
+#
 # Usage:
 #   ./scripts/configure-pr-env.sh <pr-number>
 #   PR_NUMBER=26 ./scripts/configure-pr-env.sh
@@ -22,6 +25,9 @@ set -euo pipefail
 
 PR="${1:-${PR_NUMBER:-}}"
 [[ -n "$PR" ]] || { echo "usage: $0 <pr-number>" >&2; exit 2; }
+# Digits only, so the environment below is always `cocore-pr-<N>` and this
+# script can never be pointed at a long-lived environment.
+[[ "$PR" =~ ^[0-9]+$ ]] || { echo "ERROR: PR number must be digits only, got '$PR'" >&2; exit 2; }
 
 ENV="cocore-pr-$PR"
 
@@ -53,11 +59,57 @@ except Exception: pass"
 
 bold "==> configuring $ENV"
 
+# Exchange credentials. The clone starts with every variable production has,
+# including the three that let a process write to the exchange's repo and sign
+# as the exchange. Delete them from the preview before anything else, on every
+# run. The services process separately refuses to use them outside the
+# exchange's publish environment (infra/services/src/exchange-authority.ts);
+# deleting them here also covers a branch whose code predates that check.
+#
+# This must not fail open: if the variables cannot be listed, or a delete does
+# not take, stop with an error instead of carrying on with them in place.
+EXCHANGE_CREDENTIALS=(
+  COCORE_EXCHANGE_APP_PASSWORD
+  COCORE_EXCHANGE_API_KEY
+  COCORE_EXCHANGE_PRIVATE_KEY_JWK
+)
+
+# Names (never values) of the non-empty variables on the services service.
+services_var_names() {
+  railway variables --project "$PROJECT" --service "$SERVICES_SERVICE" --environment "$ENV" --json \
+    | python3 -c "import sys,json
+for k, v in json.load(sys.stdin).items():
+    if v: print(k)"
+}
+
+NAMES="$(services_var_names)" || {
+  echo "ERROR: could not list $SERVICES_SERVICE variables in $ENV; not continuing with exchange credentials possibly in place" >&2
+  exit 1
+}
+SCRUBBED=0
+for key in "${EXCHANGE_CREDENTIALS[@]}"; do
+  if grep -qx "$key" <<<"$NAMES"; then
+    railway variable delete "$key" --project "$PROJECT" --service "$SERVICES_SERVICE" --environment "$ENV" >/dev/null
+    note "removed $key from $SERVICES_SERVICE"
+    SCRUBBED=1
+  fi
+done
+if [[ "$SCRUBBED" == "1" ]]; then
+  NAMES="$(services_var_names)" || { echo "ERROR: could not re-list $SERVICES_SERVICE variables in $ENV" >&2; exit 1; }
+  for key in "${EXCHANGE_CREDENTIALS[@]}"; do
+    if grep -qx "$key" <<<"$NAMES"; then
+      echo "ERROR: $key is still set on $SERVICES_SERVICE in $ENV after delete" >&2
+      exit 1
+    fi
+  done
+fi
+
 # Idempotency guard: if AppView already targets its own DID, this env is
 # configured — skip (no var writes, no redeploy). Lets the CI workflow run on
 # every push harmlessly; it only acts on a freshly cloned env. Override with
-# FORCE=1 to reconfigure regardless.
-if [[ "${FORCE:-0}" != "1" && "$(get "$SERVICES_SERVICE" COCORE_APPVIEW_DID)" == "$SERVICES_DID" ]]; then
+# FORCE=1 to reconfigure regardless. An env that just had exchange credentials
+# removed is NOT skipped: it needs the redeploy below for that to take effect.
+if [[ "${FORCE:-0}" != "1" && "$SCRUBBED" != "1" && "$(get "$SERVICES_SERVICE" COCORE_APPVIEW_DID)" == "$SERVICES_DID" ]]; then
   bold "==> $ENV already configured ($SERVICES_SERVICE COCORE_APPVIEW_DID == $SERVICES_DID) — nothing to do"
   exit 0
 fi
