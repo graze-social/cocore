@@ -1,6 +1,6 @@
 # ADR 0001 — Making the central `services` resilient
 
-Status: accepted (phased). Last updated 2026-06-15.
+Status: accepted (phased). Last updated 2026-12-18.
 
 ## Why this exists
 
@@ -53,6 +53,12 @@ Failure modes that follow from that shape:
 - **CI container smoke test.** CI now `docker build`s the services image,
   **boots it**, and probes `/healthz` — catching build-fine/crash-at-startup
   deploys (the `aube deploy` failure mode) before merge.
+- **No install at start.** The services image starts with
+  `aube run --no-install start`. Without the flag, aube found no install
+  record in the image (`aube install -P` does not write one) and installed
+  every package again from the npm registry at each container start: the
+  boot-time install behind the first outage above. A start now needs nothing
+  from the registry.
 - **Preview-deploy discipline.** Any `infra/` or Dockerfile change goes
   through a Railway preview deploy before `main`. No exceptions — both
   outages would have been caught here.

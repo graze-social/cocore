@@ -1407,7 +1407,7 @@ async function emitPatronageRecords(
 // keep serving: a genuinely wedged process is caught by the Railway
 // healthcheck on /healthz, and splitting the read path from the writers (see
 // docs/adr/0001-services-resilience.md) is the structural fix. Availability
-// over purity — staying up degraded beats a slow boot-install restart loop.
+// over purity — staying up degraded beats a restart loop.
 process.on("unhandledRejection", (reason) => {
   const e = reason instanceof Error ? reason : new Error(String(reason));
   console.error(`services: unhandledRejection — ${e.message}\n${e.stack ?? ""}`);
