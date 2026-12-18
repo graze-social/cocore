@@ -28,6 +28,7 @@
     "@atcute/multibase": "^1.2.0",
     "@atcute/oauth-node-client": "^1.1.1",
     "@atproto/identity": "^0.4.12",
+    "@atproto/repo": "^0.9.1",
     "@atproto/sync": "^0.2.2",
     "@cocore/o11y": "workspace:*",
     "@cocore/sdk": "workspace:*",
@@ -38,6 +39,7 @@
   },
   "devDependencies": {
     "@atproto/api": "^0.19.15",
+    "@atproto/crypto": "^0.4.5",
     "@atproto/dev-env": "^0.4.6",
     "@types/better-sqlite3": "^7.6.11",
     "@types/node": "^22.5.0",

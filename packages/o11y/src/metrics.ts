@@ -79,6 +79,35 @@ const relayEventsSeen = Metric.counter("cocore.relay.events", {
 /** Counter for relay liveness ticks. */
 export const relayEvents = relayEventsSeen;
 
+/** Jetstream intake outcomes, one tick per hinted record. "verified" is the
+ *  healthy path. "superseded" (the author's repo no longer holds that CID) is
+ *  normal in small numbers. "rejected" (a proof that does not verify) and
+ *  "dropped" (PDS unreachable past the retry budget) each mean a record was
+ *  NOT indexed; "gap" means the stored cursor was older than the Jetstream
+ *  instance retains. Any of those three is worth a look. */
+const intakeOutcomes = Metric.counter("cocore.intake.records", {
+  description: "Jetstream intake hints by outcome",
+});
+
+/** Counter for Jetstream intake outcomes, tagged by outcome. */
+export function intakeRecords(outcome: "verified" | "superseded" | "rejected" | "dropped" | "gap") {
+  return intakeOutcomes.pipe(Metric.tagged("outcome", outcome));
+}
+
+/** Shadow-mode comparison between the relay and the Jetstream intake, one
+ *  tick per record once its grace window closes. "only_relay" and
+ *  "only_jetstream" are records one transport delivered and the other did
+ *  not. "superseded" is a version the relay delivered that was replaced or
+ *  deleted before the Jetstream intake fetched it, which is expected. */
+const intakeComparisons = Metric.counter("cocore.intake.compare", {
+  description: "relay vs Jetstream intake comparison results",
+});
+
+/** Counter for shadow comparison results, tagged by result. */
+export function intakeCompare(result: "matched" | "only_relay" | "only_jetstream" | "superseded") {
+  return intakeComparisons.pipe(Metric.tagged("result", result));
+}
+
 /** OAuth session restore failures on the AppView (the sole session owner),
  *  tagged by a coarse reason so a dead service session is VISIBLE instead of
  *  surfacing only as a downstream 401 string. "needs_reauth" = the refresh

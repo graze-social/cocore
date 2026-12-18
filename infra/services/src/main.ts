@@ -27,7 +27,7 @@ import { HttpRouter } from "@effect/platform";
 import { Config, Duration, Effect, Metric, Option, Redacted, Schedule } from "effect";
 
 import { Firehose, type IndexedRecord } from "@cocore/sdk";
-import { Indexer, RelayFirehose } from "@cocore/appview/indexer";
+import { Indexer, IntakeCompare, JetstreamIntake, RelayFirehose } from "@cocore/appview/indexer";
 import { Store } from "@cocore/appview/store";
 import { buildAppviewSplit } from "@cocore/appview/api";
 import { AccountStore } from "@cocore/appview/account-store";
@@ -125,6 +125,8 @@ const CONFIG = Effect.runSync(
     relayUnauthenticated: Config.string("COCORE_RELAY_UNAUTHENTICATED_COMMITS").pipe(
       Config.withDefault("0"),
     ),
+    intake: Config.string("COCORE_INTAKE").pipe(Config.withDefault("relay")),
+    jetstreamUrl: Config.string("COCORE_JETSTREAM_URL").pipe(Config.withDefault("")),
     reconcileIntervalSeconds: Config.integer("COCORE_RECONCILE_INTERVAL_SECONDS").pipe(
       Config.withDefault(60),
     ),
@@ -250,6 +252,31 @@ const RELAY_ENABLED = !!RELAY_URL && RELAY_URL !== "off";
 // flip this to true.
 const RELAY_UNAUTHENTICATED = CONFIG.relayUnauthenticated === "1";
 
+// Which wire transport feeds the indexer (COCORE_INTAKE):
+//
+//   relay     — the relay's full subscribeRepos stream. The default, and
+//               exactly the behaviour before the Jetstream intake existed.
+//   shadow    — the relay still feeds the indexer. The Jetstream intake runs
+//               beside it, verifying every hinted record against its
+//               author's PDS but dispatching nothing, and the two are
+//               compared record by record (see pipelineState → intake).
+//   jetstream — the Jetstream intake feeds the indexer and the relay is not
+//               subscribed at all. This is the mode that removes the full
+//               firehose's bandwidth.
+//
+// A typo must not silently fall back to the full firehose, so anything else
+// refuses to boot. COCORE_JETSTREAM_URL is an optional comma-separated list
+// of Jetstream subscribe URLs; empty uses Bluesky's public instances.
+const INTAKE_MODE = (() => {
+  const mode = CONFIG.intake.trim().toLowerCase();
+  if (mode === "relay" || mode === "shadow" || mode === "jetstream") return mode;
+  throw new Error(`COCORE_INTAKE must be relay, shadow or jetstream (got "${CONFIG.intake}")`);
+})();
+const JETSTREAM_SERVICES = CONFIG.jetstreamUrl
+  .split(",")
+  .map((url) => url.trim())
+  .filter((url) => url.length > 0);
+
 // Reconcile loop cadence. Every N seconds the services container
 // scans the indexed-receipt table for receipts that don't yet have a
 // settlement record, and re-invokes `exchange.onReceipt` for each.
@@ -317,8 +344,9 @@ async function main() {
   //
   //     Disabled when COCORE_RELAY_URL="off" or empty — useful for
   //     unit tests that don't want to hit the wire.
+  const intakeCompare = INTAKE_MODE === "shadow" ? new IntakeCompare() : undefined;
   let relay: RelayFirehose | undefined;
-  if (RELAY_ENABLED) {
+  if (RELAY_ENABLED && INTAKE_MODE !== "jetstream") {
     const initialCursor = (() => {
       const raw = store.getCursor("relay");
       const n = raw ? Number(raw) : Number.NaN;
@@ -329,6 +357,7 @@ async function main() {
       out: firehose,
       unauthenticatedCommits: RELAY_UNAUTHENTICATED,
       ...(initialCursor !== undefined ? { initialCursor } : {}),
+      ...(intakeCompare ? { onRecord: (rec, at) => intakeCompare.seen("relay", rec, at) } : {}),
       setCursor: async (cursor: number) => {
         // Best-effort: cursor persistence on every event would dwarf
         // the actual indexing work. The runner debounces internally.
@@ -343,8 +372,44 @@ async function main() {
     console.error(
       `relay: subscribed to ${RELAY_URL} cursor=${initialCursor ?? "head"} unauthenticatedCommits=${RELAY_UNAUTHENTICATED}`,
     );
+  } else if (INTAKE_MODE === "jetstream") {
+    console.error("relay: not subscribed (COCORE_INTAKE=jetstream)");
   } else {
     console.error("relay: disabled (COCORE_RELAY_URL unset or 'off')");
+  }
+
+  // 1b. Jetstream intake (COCORE_INTAKE=shadow|jetstream). Its cursor is
+  //     wall-clock microseconds, a different unit from the relay's seq, so
+  //     it is stored under its own key. With no stored cursor it replays
+  //     the last hour, which closes the gap when switching from the relay.
+  let jetstream: JetstreamIntake | undefined;
+  if (INTAKE_MODE !== "relay") {
+    const storedCursor = (() => {
+      const raw = store.getCursor("jetstream");
+      const n = raw ? Number(raw) : Number.NaN;
+      return Number.isFinite(n) ? n : undefined;
+    })();
+    jetstream = new JetstreamIntake({
+      services: JETSTREAM_SERVICES,
+      ...(INTAKE_MODE === "jetstream" ? { out: firehose } : {}),
+      ...(intakeCompare
+        ? {
+            onRecord: (rec, at) => intakeCompare.seen("jetstream", rec, at),
+            onSkipped: (rec, reason, at) => intakeCompare.skipped(rec, reason, at),
+          }
+        : {}),
+      ...(storedCursor !== undefined ? { initialCursor: storedCursor } : {}),
+      setCursor: async (cursor: number) => {
+        store.setCursor("jetstream", String(cursor));
+      },
+    });
+    jetstream.start();
+    console.error(
+      `jetstream: intake started mode=${INTAKE_MODE} cursor=${storedCursor ?? "1h lookback"} services=${JETSTREAM_SERVICES.length > 0 ? JETSTREAM_SERVICES.join(",") : "default"}`,
+    );
+  }
+  if (intakeCompare) {
+    setInterval(() => intakeCompare.sweep(), 60_000).unref();
   }
 
   // 2. Exchange. Verifies receipts + publishes settlement records.
@@ -922,6 +987,14 @@ async function main() {
           // silent — the failure that starved resolution in 2026-06. null
           // when the relay is disabled in this deployment.
           relay: relay ? relay.getLiveness() : null,
+          // Which transport feeds the indexer, the Jetstream intake's own
+          // liveness and outcome counters, and (shadow mode) the running
+          // relay-vs-Jetstream comparison.
+          intake: {
+            mode: INTAKE_MODE,
+            jetstream: jetstream ? { ...jetstream.getLiveness(), ...jetstream.getStats() } : null,
+            compare: intakeCompare ? intakeCompare.snapshot() : null,
+          },
           // Quick at-a-glance counters across the ring buffer: helps operators
           // see "are we mostly resolve-failing, or mostly settling, or mostly
           // rejecting?" without scrolling the per-receipt list.
