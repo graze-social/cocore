@@ -258,6 +258,12 @@ route it through the public edge (slower + subject to edge connection churn).
   If `aube install` locally produces a non-trivial diff to
   `pnpm-lock.yaml`, the deploy will fail with `lockfile is out of date
   with package.json`. Commit the regenerated lockfile.
+- **No install at start** — the services image starts with
+  `aube run --no-install start`, so a container start uses the
+  `node_modules` built into the image and needs nothing from the npm
+  registry. Keep the flag: the image installs with `-P`, which leaves no
+  install record, and without the flag aube installs every package again
+  at each start (about 140 MB from the registry, 10 to 35 seconds).
 - **SQLite + replicas** — `services` uses SQLite via the volume, which
   caps it to one replica. Switch to Postgres before scaling out.
 - **Closed-loop credits** — settlement runs entirely through the
