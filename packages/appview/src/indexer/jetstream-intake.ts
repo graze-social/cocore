@@ -1,0 +1,687 @@
+// JetstreamIntake: a filtered wire transport for the Indexer.
+//
+// RelayFirehose subscribes to the relay's full `subscribeRepos` stream and
+// discards everything outside `dev.cocore.*` — on the order of 160 GiB a day
+// to keep a few hundred records. This module asks a Jetstream instance to do
+// the filtering upstream instead, which brings the stream to well under
+// 1 GiB a day.
+//
+// Jetstream is NOT an authenticated transport: it re-encodes commits as JSON
+// and drops the signed commit and MST proof. So we never index what it
+// sends. A Jetstream commit event is treated purely as a HINT that
+// `at://did/collection/rkey` now has a given CID. For each hint we:
+//
+//   1. resolve the author's DID document (PDS endpoint + signing key);
+//   2. fetch a proof for that one record from the author's own PDS
+//      (`com.atproto.sync.getRecord` → a CAR holding the signed commit, the
+//      MST path and the record block);
+//   3. verify it with `verifyProofs` — the same check @atproto/sync runs on
+//      relay commits: commit DID, commit signature, MST path → CID;
+//   4. decode the record from the verified block with `cborToLexRecord`.
+//
+// The (uri, cid, body) that reach the Indexer are therefore byte-for-byte
+// what the relay path produces, so the federation invariant holds on either
+// transport. A hostile or buggy Jetstream can at worst WITHHOLD hints; it
+// cannot make us index a record its author did not sign.
+//
+// Delivery is at-least-once. The persisted cursor never moves past an event
+// that is still being verified or retried, and a reconnect rewinds a few
+// seconds, so a crash or a flaky PDS replays rather than drops. Indexing is
+// idempotent (store.upsert is keyed by uri), so replays are harmless.
+
+import { IdResolver } from "@atproto/identity";
+import { RepoVerificationError, cborToLexRecord, readCar, verifyProofs } from "@atproto/repo";
+import { logWarn, makeRuntime, metrics, record, type O11yRuntime } from "@cocore/o11y";
+import type { Firehose as CocoreFirehose, IndexedRecord } from "@cocore/sdk";
+import { Effect, Fiber, Metric } from "effect";
+
+import { ALL_COLLECTIONS, RECONNECT_SCHEDULE, superviseRelay } from "./relay-firehose.ts";
+
+const runtime: O11yRuntime = makeRuntime({ serviceName: "cocore-appview" });
+
+/** Bluesky's public Jetstream instances. Cursors are wall-clock microseconds,
+ *  so they are portable across instances and we can rotate on reconnect. */
+const DEFAULT_JETSTREAM_SERVICES = [
+  "wss://jetstream2.us-west.bsky.network/subscribe",
+  "wss://jetstream1.us-west.bsky.network/subscribe",
+  "wss://jetstream2.us-east.bsky.network/subscribe",
+  "wss://jetstream1.us-east.bsky.network/subscribe",
+] as const;
+
+/** Rewind applied to the cursor on every (re)connect, per Jetstream's own
+ *  guidance, so playback is gapless across instances whose clocks differ. */
+const REWIND_US = 5_000_000;
+/** With no stored cursor (first boot on this transport) replay this far back
+ *  so the switch from the relay leaves no gap. */
+const DEFAULT_LOOKBACK_MS = 60 * 60 * 1000;
+/** A first event this far past the requested cursor means the instance no
+ *  longer holds the window we asked for: events were missed. */
+const GAP_WARN_US = 10 * 60 * 1_000_000;
+/** Jetstream sends #identity/#account events for every repo regardless of
+ *  the collection filter, so a healthy socket is never quiet for long. */
+const DEFAULT_STALL_MS = 90_000;
+const CURSOR_PERSIST_MS = 5_000;
+const LIVENESS_SAMPLE_EVERY = 500;
+const PROOF_TIMEOUT_MS = 10_000;
+const PROOF_MAX_BYTES = 5 * 1024 * 1024;
+/** Backoff between attempts for one hint when the PDS or PLC is unreachable.
+ *  About 23 minutes in total, then the hint is dropped and logged. */
+const DEFAULT_RETRY_DELAYS_MS = [
+  5_000, 15_000, 45_000, 120_000, 300_000, 300_000, 300_000, 300_000,
+] as const;
+const RECENT_KEYS_MAX = 2_000;
+
+// ---------------------------------------------------------------- wire ----
+
+export type JetstreamEvent =
+  | {
+      kind: "commit";
+      timeUs: number;
+      did: string;
+      operation: string;
+      collection: string;
+      rkey: string;
+      cid: string | undefined;
+    }
+  | { kind: "other"; timeUs: number };
+
+/** Parse one Jetstream text frame. Returns null for anything that is not a
+ *  well-formed event; the caller ignores those. */
+export function parseJetstreamEvent(raw: string): JetstreamEvent | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object") return null;
+  const evt = parsed as { kind?: unknown; did?: unknown; time_us?: unknown; commit?: unknown };
+  if (typeof evt.time_us !== "number" || !Number.isFinite(evt.time_us)) return null;
+  if (evt.kind !== "commit") return { kind: "other", timeUs: evt.time_us };
+  const commit = evt.commit as
+    | { operation?: unknown; collection?: unknown; rkey?: unknown; cid?: unknown }
+    | undefined;
+  if (
+    typeof evt.did !== "string" ||
+    !commit ||
+    typeof commit.operation !== "string" ||
+    typeof commit.collection !== "string" ||
+    typeof commit.rkey !== "string"
+  ) {
+    return null;
+  }
+  return {
+    kind: "commit",
+    timeUs: evt.time_us,
+    did: evt.did,
+    operation: commit.operation,
+    collection: commit.collection,
+    rkey: commit.rkey,
+    cid: typeof commit.cid === "string" ? commit.cid : undefined,
+  };
+}
+
+/** Subscribe URL for a Jetstream instance, filtered to `collections`. */
+export function buildSubscribeUrl(
+  service: string,
+  collections: readonly string[],
+  cursorUs?: number,
+): string {
+  const url = new URL(service);
+  for (const c of collections) url.searchParams.append("wantedCollections", c);
+  if (cursorUs !== undefined) {
+    url.searchParams.set("cursor", String(Math.max(0, Math.floor(cursorUs))));
+  }
+  return url.toString();
+}
+
+// -------------------------------------------------------------- cursor ----
+
+/** Tracks the highest cursor that is safe to persist: every event at or
+ *  before it has been fully handled. Events that need async work (`begin`)
+ *  hold the cursor back until they `end`, however long their retries take. */
+export class CursorTracker {
+  private last: number | undefined;
+  private inflight = new Map<number, number>();
+
+  constructor(initial?: number) {
+    this.last = initial;
+  }
+
+  /** An event that needed no async work. */
+  observe(timeUs: number): void {
+    if (this.last === undefined || timeUs > this.last) this.last = timeUs;
+  }
+
+  begin(timeUs: number): void {
+    this.observe(timeUs);
+    this.inflight.set(timeUs, (this.inflight.get(timeUs) ?? 0) + 1);
+  }
+
+  end(timeUs: number): void {
+    const n = this.inflight.get(timeUs);
+    if (n === undefined) return;
+    if (n <= 1) this.inflight.delete(timeUs);
+    else this.inflight.set(timeUs, n - 1);
+  }
+
+  pending(): number {
+    let n = 0;
+    for (const count of this.inflight.values()) n += count;
+    return n;
+  }
+
+  safe(): number | undefined {
+    let oldest: number | undefined;
+    for (const timeUs of this.inflight.keys()) {
+      if (oldest === undefined || timeUs < oldest) oldest = timeUs;
+    }
+    return oldest === undefined ? this.last : oldest - 1;
+  }
+}
+
+// -------------------------------------------------------- verification ----
+
+export interface RecordHint {
+  did: string;
+  collection: string;
+  rkey: string;
+  cid: string;
+}
+
+/** Network seams. Production uses `defaultIntakeDeps()`; tests inject fakes. */
+export interface IntakeDeps {
+  resolveIdentity: (
+    did: string,
+    forceRefresh?: boolean,
+  ) => Promise<{ pds: string; signingKey: string }>;
+  /** Proof CAR for one record, or null when the PDS says it has no such
+   *  record. Throws on anything that may succeed later (network, 429, 5xx). */
+  fetchRecordProof: (pds: string, hint: RecordHint) => Promise<Uint8Array | null>;
+}
+
+export type VerifyOutcome =
+  | { kind: "verified"; record: IndexedRecord }
+  /** The author's repo no longer holds this CID at this path (updated or
+   *  deleted since the hint), or never did. Nothing to index. */
+  | { kind: "superseded" }
+  /** The PDS returned a proof that does not verify against the author's
+   *  signing key, even after re-resolving the DID document. */
+  | { kind: "rejected"; reason: string };
+
+/** Fetch and verify one hinted record. Throws only for transient failures
+ *  (identity resolution, network, PDS 5xx); the caller retries those. */
+export async function fetchVerifiedRecord(
+  deps: IntakeDeps,
+  hint: RecordHint,
+): Promise<VerifyOutcome> {
+  const attempt = async (forceRefresh: boolean): Promise<VerifyOutcome | "bad-proof"> => {
+    const { pds, signingKey } = await deps.resolveIdentity(hint.did, forceRefresh);
+    const proof = await deps.fetchRecordProof(pds, hint);
+    if (proof === null) return { kind: "superseded" };
+
+    let blocks: Awaited<ReturnType<typeof readCar>>["blocks"];
+    try {
+      // Verifies every block's bytes against its CID.
+      ({ blocks } = await readCar(proof));
+    } catch {
+      return "bad-proof";
+    }
+    const claimed = blocks.entries().find((entry) => entry.cid.toString() === hint.cid);
+    if (!claimed) return { kind: "superseded" };
+
+    try {
+      const { verified } = await verifyProofs(
+        proof,
+        [{ collection: hint.collection, rkey: hint.rkey, cid: claimed.cid }],
+        hint.did,
+        signingKey,
+      );
+      if (verified.length !== 1) return { kind: "superseded" };
+    } catch (err) {
+      if (err instanceof RepoVerificationError) return "bad-proof";
+      throw err;
+    }
+
+    return {
+      kind: "verified",
+      record: {
+        uri: `at://${hint.did}/${hint.collection}/${hint.rkey}`,
+        cid: hint.cid,
+        collection: hint.collection,
+        repo: hint.did,
+        rkey: hint.rkey,
+        body: cborToLexRecord(claimed.bytes),
+      },
+    };
+  };
+
+  const first = await attempt(false);
+  if (first !== "bad-proof") return first;
+  // The signing key may have rotated, or the repo moved PDS. Re-resolve once.
+  const second = await attempt(true);
+  if (second !== "bad-proof") return second;
+  return {
+    kind: "rejected",
+    reason: "proof does not verify against the signing key in the DID document",
+  };
+}
+
+/** A PDS endpoint comes out of a DID document, which anyone can write. Only
+ *  fetch from public https origins so a crafted document cannot point the
+ *  AppView at loopback, link-local or in-cluster addresses. */
+export function isPublicHttpsOrigin(endpoint: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(endpoint);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== "https:") return false;
+  const host = url.hostname.toLowerCase();
+  if (host === "localhost" || !host.includes(".")) return false;
+  if (/^[\d.]+$/.test(host) || host.startsWith("[")) return false;
+  return !/\.(localhost|local|internal|svc|lan|home|arpa)$/.test(host);
+}
+
+/** Production network seams: PLC / did:web via @atproto/identity, and the
+ *  author's PDS over HTTPS. */
+function defaultIntakeDeps(): IntakeDeps {
+  const idResolver = new IdResolver({ timeout: 5_000 });
+  return {
+    resolveIdentity: async (did, forceRefresh) => {
+      const data = await idResolver.did.resolveAtprotoData(did, forceRefresh);
+      return { pds: data.pds, signingKey: data.signingKey };
+    },
+    fetchRecordProof: async (pds, hint) => {
+      if (!isPublicHttpsOrigin(pds)) {
+        console.error(`jetstream-intake: not fetching ${hint.did} from non-public PDS "${pds}"`);
+        return null;
+      }
+      const url = new URL("/xrpc/com.atproto.sync.getRecord", pds);
+      url.searchParams.set("did", hint.did);
+      url.searchParams.set("collection", hint.collection);
+      url.searchParams.set("rkey", hint.rkey);
+      const res = await fetch(url, {
+        headers: { accept: "application/vnd.ipld.car" },
+        signal: AbortSignal.timeout(PROOF_TIMEOUT_MS),
+      });
+      if (res.status === 429 || res.status >= 500) {
+        throw new Error(`getRecord ${res.status} from ${url.host}`);
+      }
+      // Any other non-2xx is the PDS saying it will not serve this record
+      // (RecordNotFound, RepoNotFound, takendown, deactivated).
+      if (!res.ok) return null;
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      if (bytes.byteLength > PROOF_MAX_BYTES) {
+        throw new Error(`getRecord proof from ${url.host} is ${bytes.byteLength} bytes`);
+      }
+      return bytes;
+    },
+  };
+}
+
+// -------------------------------------------------------------- socket ----
+
+interface IntakeSocket {
+  close(): void;
+}
+
+export interface SocketHandlers {
+  onMessage: (data: string) => void;
+  /** The socket is gone, for any reason. Called at most once. */
+  onClose: (reason: string) => void;
+}
+
+export type SocketFactory = (url: string, handlers: SocketHandlers) => IntakeSocket;
+
+const webSocketFactory: SocketFactory = (url, handlers) => {
+  const ws = new WebSocket(url);
+  ws.addEventListener("message", (ev) => {
+    if (typeof ev.data === "string") handlers.onMessage(ev.data);
+  });
+  ws.addEventListener("close", (ev) => handlers.onClose(`closed code=${ev.code}`));
+  ws.addEventListener("error", () => handlers.onClose("socket error"));
+  return { close: () => ws.close() };
+};
+
+// -------------------------------------------------------------- intake ----
+
+export interface JetstreamIntakeOpts {
+  /** Jetstream subscribe URLs, tried in rotation. Defaults to Bluesky's
+   *  public instances. */
+  services?: readonly string[];
+  /** Cocore Firehose to fan verified records into. Omit to run in shadow
+   *  mode: records are fetched and verified, reported through `onRecord`,
+   *  and never dispatched. */
+  out?: CocoreFirehose;
+  /** Called for every verified record, before dispatch. */
+  onRecord?: (rec: IndexedRecord, eventTimeMs: number) => void;
+  /** Called for every hint that ended without a record to index. */
+  onSkipped?: (
+    rec: { uri: string; cid: string },
+    reason: "superseded" | "rejected" | "dropped",
+    eventTimeMs: number,
+  ) => void;
+  /** Stored cursor (unix microseconds). Absent → start `lookbackMs` ago. */
+  initialCursor?: number;
+  lookbackMs?: number;
+  /** Durably store the cursor. Called every few seconds when it has moved. */
+  setCursor?: (cursorUs: number) => Promise<void>;
+  deps?: IntakeDeps;
+  connect?: SocketFactory;
+  retryDelaysMs?: readonly number[];
+  stallMs?: number;
+}
+
+export interface JetstreamIntakeStats {
+  hints: number;
+  verified: number;
+  superseded: number;
+  rejected: number;
+  retried: number;
+  dropped: number;
+  gaps: number;
+  pending: number;
+  cursorUs: number | null;
+}
+
+interface Job {
+  hint: RecordHint;
+  key: string;
+  timeUs: number;
+  attempt: number;
+}
+
+export class JetstreamIntake {
+  private services: readonly string[];
+  private opts: JetstreamIntakeOpts;
+  private deps: IntakeDeps;
+  private connect: SocketFactory;
+  private retryDelays: readonly number[];
+  private stallMs: number;
+  private wanted: Set<string>;
+  private tracker: CursorTracker;
+  private fiber?: Fiber.RuntimeFiber<void, unknown>;
+  private persistTimer?: ReturnType<typeof setInterval>;
+  private retryTimers = new Set<ReturnType<typeof setTimeout>>();
+  /** Hints being verified or waiting on a retry, by `uri@cid`. */
+  private active = new Set<string>();
+  /** Hints recently settled, so a reconnect rewind does not refetch them. */
+  private recent = new Set<string>();
+  /** Verification runs one hint at a time, in arrival order. */
+  private queue: Promise<void> = Promise.resolve();
+  private attempts = 0;
+  private lastPersisted: number | undefined;
+  private lastEventAt = 0;
+  private eventCount = 0;
+  private stopped = false;
+  private counts = {
+    hints: 0,
+    verified: 0,
+    superseded: 0,
+    rejected: 0,
+    retried: 0,
+    dropped: 0,
+    gaps: 0,
+  };
+
+  constructor(opts: JetstreamIntakeOpts = {}) {
+    this.opts = opts;
+    this.services =
+      opts.services && opts.services.length > 0 ? opts.services : DEFAULT_JETSTREAM_SERVICES;
+    this.deps = opts.deps ?? defaultIntakeDeps();
+    this.connect = opts.connect ?? webSocketFactory;
+    this.retryDelays = opts.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS;
+    this.stallMs = opts.stallMs ?? DEFAULT_STALL_MS;
+    this.wanted = new Set<string>(ALL_COLLECTIONS);
+    const lookbackMs = opts.lookbackMs ?? DEFAULT_LOOKBACK_MS;
+    this.tracker = new CursorTracker(opts.initialCursor ?? (Date.now() - lookbackMs) * 1000);
+  }
+
+  start(): void {
+    if (this.fiber) return;
+    this.stopped = false;
+    this.persistTimer = setInterval(() => void this.persistCursor(), CURSOR_PERSIST_MS);
+    this.fiber = runtime.runFork(superviseRelay(() => this.connectOnce(), RECONNECT_SCHEDULE));
+  }
+
+  async stop(): Promise<void> {
+    this.stopped = true;
+    const fiber = this.fiber;
+    this.fiber = undefined;
+    if (this.persistTimer) clearInterval(this.persistTimer);
+    for (const timer of this.retryTimers) clearTimeout(timer);
+    this.retryTimers.clear();
+    if (fiber) await runtime.runPromise(Fiber.interrupt(fiber)).catch(() => {});
+    // Let the hint in hand finish so its cursor movement is not lost.
+    await this.queue.catch(() => {});
+    await this.persistCursor();
+  }
+
+  /** Same shape as `RelayFirehose.getLiveness()`. */
+  getLiveness(): { lastEventAt: string | null; idleMs: number | null } {
+    if (this.lastEventAt === 0) return { lastEventAt: null, idleMs: null };
+    return {
+      lastEventAt: new Date(this.lastEventAt).toISOString(),
+      idleMs: Date.now() - this.lastEventAt,
+    };
+  }
+
+  getStats(): JetstreamIntakeStats {
+    return {
+      ...this.counts,
+      pending: this.tracker.pending(),
+      cursorUs: this.tracker.safe() ?? null,
+    };
+  }
+
+  /** Resolves once every hint received so far has been verified, dropped or
+   *  parked on a retry timer. */
+  async idle(): Promise<void> {
+    await this.queue;
+  }
+
+  /** One subscription attempt. The supervisor retries this same Effect value,
+   *  so the instance and cursor are chosen inside `suspend`: each attempt
+   *  rotates to the next instance and resumes from the current safe cursor. */
+  private connectOnce(): Effect.Effect<void, Error> {
+    return Effect.suspend(() => {
+      const service = this.services[this.attempts % this.services.length] ?? this.services[0]!;
+      this.attempts += 1;
+      const safe = this.tracker.safe();
+      const cursor = safe === undefined ? undefined : Math.max(0, safe - REWIND_US);
+      return this.subscribe(service, cursor);
+    });
+  }
+
+  private subscribe(service: string, cursor: number | undefined): Effect.Effect<void, Error> {
+    const url = buildSubscribeUrl(service, ALL_COLLECTIONS, cursor);
+
+    return Effect.async<void, Error>((resume) => {
+      let settled = false;
+      let first = true;
+      let lastMessageAt = Date.now();
+      let socket: IntakeSocket | undefined;
+      let watchdog: ReturnType<typeof setInterval> | undefined;
+
+      const end = (reason: string | null) => {
+        if (settled) return;
+        settled = true;
+        if (watchdog) clearInterval(watchdog);
+        socket?.close();
+        if (reason !== null) resume(Effect.fail(new Error(reason)));
+      };
+
+      socket = this.connect(url, {
+        onMessage: (data) => {
+          if (settled) return;
+          lastMessageAt = Date.now();
+          const evt = parseJetstreamEvent(data);
+          if (!evt) return;
+          if (first) {
+            first = false;
+            if (cursor !== undefined && evt.timeUs - cursor > GAP_WARN_US) {
+              this.reportGap(service, cursor, evt.timeUs);
+            }
+          }
+          this.handleEvent(evt);
+        },
+        onClose: (reason) => end(`jetstream ${service}: ${reason}`),
+      });
+      if (settled) socket.close();
+
+      watchdog = setInterval(
+        () => {
+          if (Date.now() - lastMessageAt > this.stallMs) {
+            end(`jetstream ${service}: no events for ${this.stallMs}ms`);
+          }
+        },
+        Math.max(1_000, Math.floor(this.stallMs / 4)),
+      );
+
+      return Effect.sync(() => end(null));
+    }).pipe(
+      Effect.withSpan("jetstream.subscribe", { attributes: { "jetstream.service": service } }),
+      Effect.tapError((err) =>
+        logWarn("jetstream-intake subscription dropped; reconnecting", {
+          service,
+          cursor: this.tracker.safe(),
+          error: err.message,
+        }),
+      ),
+    );
+  }
+
+  private reportGap(service: string, cursor: number, firstUs: number): void {
+    this.counts.gaps += 1;
+    record(runtime, Metric.increment(metrics.intakeRecords("gap")));
+    runtime.runFork(
+      logWarn("jetstream-intake cursor is older than the instance retains; events were missed", {
+        service,
+        cursor,
+        firstEventUs: firstUs,
+        gapSeconds: Math.round((firstUs - cursor) / 1_000_000),
+      }),
+    );
+  }
+
+  private handleEvent(evt: JetstreamEvent): void {
+    this.lastEventAt = Date.now();
+    if (++this.eventCount % LIVENESS_SAMPLE_EVERY === 0) {
+      record(runtime, Metric.increment(metrics.relayEvents));
+    }
+    if (
+      evt.kind !== "commit" ||
+      evt.cid === undefined ||
+      (evt.operation !== "create" && evt.operation !== "update") ||
+      !this.wanted.has(evt.collection)
+    ) {
+      // #identity / #account noise, deletes (not indexed on the relay path
+      // either), and anything outside the cocore collections.
+      this.tracker.observe(evt.timeUs);
+      return;
+    }
+    const hint: RecordHint = {
+      did: evt.did,
+      collection: evt.collection,
+      rkey: evt.rkey,
+      cid: evt.cid,
+    };
+    const key = `at://${hint.did}/${hint.collection}/${hint.rkey}@${hint.cid}`;
+    if (this.active.has(key) || this.recent.has(key)) {
+      this.tracker.observe(evt.timeUs);
+      return;
+    }
+    this.counts.hints += 1;
+    this.active.add(key);
+    this.tracker.begin(evt.timeUs);
+    const job: Job = { hint, key, timeUs: evt.timeUs, attempt: 0 };
+    this.queue = this.queue.then(() => this.process(job));
+  }
+
+  private async process(job: Job): Promise<void> {
+    if (this.stopped) return;
+    let outcome: VerifyOutcome;
+    try {
+      outcome = await fetchVerifiedRecord(this.deps, job.hint);
+    } catch (err) {
+      this.retryOrDrop(job, err);
+      return;
+    }
+    if (outcome.kind === "verified") {
+      this.counts.verified += 1;
+      try {
+        this.opts.onRecord?.(outcome.record, Math.floor(job.timeUs / 1000));
+      } catch (e) {
+        console.error(`jetstream-intake: onRecord failed: ${(e as Error).message}`);
+      }
+      if (this.opts.out) await this.opts.out.dispatch(outcome.record);
+    } else if (outcome.kind === "superseded") {
+      this.counts.superseded += 1;
+      this.reportSkipped(job, "superseded");
+    } else {
+      this.counts.rejected += 1;
+      console.error(`jetstream-intake: rejected ${job.key}: ${outcome.reason}`);
+      this.reportSkipped(job, "rejected");
+    }
+    record(runtime, Metric.increment(metrics.intakeRecords(outcome.kind)));
+    this.settle(job);
+  }
+
+  private retryOrDrop(job: Job, err: unknown): void {
+    const message = err instanceof Error ? err.message : String(err);
+    const delay = this.retryDelays[job.attempt];
+    if (delay === undefined) {
+      this.counts.dropped += 1;
+      record(runtime, Metric.increment(metrics.intakeRecords("dropped")));
+      console.error(
+        `jetstream-intake: giving up on ${job.key} after ${job.attempt + 1} attempts: ${message}`,
+      );
+      this.reportSkipped(job, "dropped");
+      this.settle(job);
+      return;
+    }
+    job.attempt += 1;
+    this.counts.retried += 1;
+    const timer = setTimeout(() => {
+      this.retryTimers.delete(timer);
+      void this.process(job);
+    }, delay);
+    this.retryTimers.add(timer);
+  }
+
+  private reportSkipped(job: Job, reason: "superseded" | "rejected" | "dropped"): void {
+    const { did, collection, rkey, cid } = job.hint;
+    try {
+      this.opts.onSkipped?.(
+        { uri: `at://${did}/${collection}/${rkey}`, cid },
+        reason,
+        Math.floor(job.timeUs / 1000),
+      );
+    } catch (e) {
+      console.error(`jetstream-intake: onSkipped failed: ${(e as Error).message}`);
+    }
+  }
+
+  private settle(job: Job): void {
+    this.active.delete(job.key);
+    this.recent.add(job.key);
+    if (this.recent.size > RECENT_KEYS_MAX) {
+      const oldest = this.recent.values().next().value;
+      if (oldest !== undefined) this.recent.delete(oldest);
+    }
+    this.tracker.end(job.timeUs);
+  }
+
+  private async persistCursor(): Promise<void> {
+    const cursor = this.tracker.safe();
+    if (cursor === undefined || cursor === this.lastPersisted || !this.opts.setCursor) return;
+    try {
+      await this.opts.setCursor(cursor);
+      this.lastPersisted = cursor;
+    } catch (e) {
+      console.error(`jetstream-intake: setCursor failed: ${(e as Error).message}`);
+    }
+  }
+}

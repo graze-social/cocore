@@ -40,7 +40,8 @@ const ACCOUNT_COLLECTIONS = [
   "dev.cocore.account.friend",
 ] as const;
 
-const ALL_COLLECTIONS = [...COLLECTIONS, ...ACCOUNT_COLLECTIONS];
+/** Shared with the Jetstream intake so both transports index the same set. */
+export const ALL_COLLECTIONS = [...COLLECTIONS, ...ACCOUNT_COLLECTIONS];
 
 const COLLECTION_SET = new Set<string>(ALL_COLLECTIONS);
 
@@ -54,7 +55,7 @@ const runtime: O11yRuntime = makeRuntime({ serviceName: "cocore-appview" });
 // (`either` takes the shorter of the two delays, so once the
 // exponential growth passes 30s the 30s schedule wins). Recurs
 // forever, so a dropped subscription always tries to reconnect.
-const RECONNECT_SCHEDULE = Schedule.exponential("1 second").pipe(
+export const RECONNECT_SCHEDULE = Schedule.exponential("1 second").pipe(
   Schedule.jittered,
   Schedule.either(Schedule.spaced("30 seconds")),
 );
@@ -141,6 +142,10 @@ export interface RelayFirehoseOpts {
    *  in-memory tests; production implementations should durably
    *  store this so a restart resumes where it left off. */
   setCursor?: (cursor: number) => Promise<void>;
+  /** Called for every cocore record just before it is dispatched, with the
+   *  relay's event time. Used to compare this transport against the
+   *  Jetstream intake while that runs in shadow mode. */
+  onRecord?: (rec: IndexedRecord, eventTimeMs: number) => void;
 }
 
 export class RelayFirehose {
@@ -183,7 +188,12 @@ export class RelayFirehose {
         if (evt.event === "create" || evt.event === "update") {
           const commit = evt as AtCommitEvt;
           if (!COLLECTION_SET.has(commit.collection)) return;
-          await opts.out.dispatch(toCocoreIndexedRecord(commit));
+          const rec = toCocoreIndexedRecord(commit);
+          if (opts.onRecord) {
+            const at = commit.time ? Date.parse(commit.time) : Number.NaN;
+            opts.onRecord(rec, Number.isFinite(at) ? at : Date.now());
+          }
+          await opts.out.dispatch(rec);
         }
         // Ignore #identity, #account, #sync, and tombstones for
         // now. M11.5: emit a deletion event into the cocore
@@ -316,6 +326,8 @@ interface AtCommitEvt {
   cid?: { toString(): string } | null;
   record?: unknown;
   uri?: { toString(): string };
+  /** RFC3339 time the relay stamped on the event. */
+  time?: string;
 }
 
 function toCocoreIndexedRecord(evt: AtCommitEvt): IndexedRecord {
