@@ -23,7 +23,7 @@ import {
   startServiceSessionKeepAlive,
 } from "../auth/oauth-client.ts";
 import { buildDevicePairRouter } from "../devicepair/routes.ts";
-import { parseReturnHosts } from "../devicepair/pair-meta.ts";
+import { parseReturnHosts, parseTrustedProxyHops } from "../devicepair/pair-meta.ts";
 import { PairStore } from "../devicepair/pair-store.ts";
 import { buildInferenceRouter } from "../inference/routes.ts";
 import { AccountStore } from "../operational/account-store.ts";
@@ -405,17 +405,22 @@ function buildAppviewRouters(
     // Hosts an application may ask to be returned to after the user approves
     // a pairing (Graze's "Connect co/core"). Unset → return URLs are dropped.
     const returnHosts = parseReturnHosts(process.env["COCORE_PAIR_RETURN_HOSTS"]);
+    // Which `x-forwarded-for` entry the per-client limits count under. Unset
+    // (0) → the first, right behind an edge that replaces the caller's header.
+    // Set to the number of proxies in front when they append instead.
+    const trustedProxyHops = parseTrustedProxyHops(process.env["COCORE_TRUSTED_PROXY_HOPS"]);
     routers.push(
       buildDevicePairRouter(new PairStore(verificationBase), {
         accountStore: opts.accountStore,
         appviewDid: opts.appviewDid,
         apiBase,
         returnHosts,
+        trustedProxyHops,
         ...(internalSecret ? { internalSecret } : {}),
       }),
     );
     console.error(
-      `appview: device-pair endpoints enabled (return hosts: ${returnHosts.length ? returnHosts.join(",") : "none"})`,
+      `appview: device-pair endpoints enabled (return hosts: ${returnHosts.length ? returnHosts.join(",") : "none"}; trusted proxy hops: ${trustedProxyHops})`,
     );
   }
 

@@ -70,12 +70,44 @@ export function sanitizePairMeta(body: unknown, allowedHosts: readonly string[])
   };
 }
 
-/** The client IP as the edge saw it: first hop of `x-forwarded-for`, else
- *  `x-real-ip`, else "unknown" (which then shares one budget — acceptable for
- *  a fallback that should never happen behind Railway's proxy). */
-export function clientKey(forwardedFor: string | undefined, realIp: string | undefined): string {
-  const first = (forwardedFor ?? "").split(",")[0]?.trim();
-  if (first) return first;
+/** Parse `COCORE_TRUSTED_PROXY_HOPS`: how many proxies in front of this
+ *  process APPEND the address they saw to `x-forwarded-for`. Unset, empty or
+ *  anything that is not a whole number >= 0 means 0. */
+export function parseTrustedProxyHops(raw: string | undefined): number {
+  const cleaned = (raw ?? "").trim();
+  if (!/^\d{1,2}$/.test(cleaned)) return 0;
+  return Number(cleaned);
+}
+
+/** The address a request is counted under: one entry of `x-forwarded-for`,
+ *  else `x-real-ip`, else "unknown" (which then shares one budget — acceptable
+ *  for a fallback that should never happen behind a proxy).
+ *
+ *  Which entry depends on what the proxy in front does with a header the
+ *  caller sent itself:
+ *
+ *  - `trustedHops` 0 (the default): the FIRST entry. Right when the edge
+ *    replaces the caller's header with its own, as Railway's does, so the
+ *    first entry is the edge's own view of the caller.
+ *  - `trustedHops` N >= 1: the Nth entry from the RIGHT. Right when N proxies
+ *    each append the peer they saw and keep what was already there (an AWS
+ *    load balancer in its default mode). Everything left of that entry came
+ *    from the caller and can say anything; keying on it would let a script
+ *    pick a new budget for every request.
+ *
+ *  A header shorter than N entries (a request that did not come through every
+ *  proxy) is read from its first entry. */
+export function clientKey(
+  forwardedFor: string | undefined,
+  realIp: string | undefined,
+  trustedHops = 0,
+): string {
+  const hops = (forwardedFor ?? "")
+    .split(",")
+    .map((h) => h.trim())
+    .filter((h) => h.length > 0);
+  const picked = trustedHops >= 1 ? hops[Math.max(0, hops.length - trustedHops)] : hops[0];
+  if (picked) return picked;
   const real = (realIp ?? "").trim();
   return real || "unknown";
 }
