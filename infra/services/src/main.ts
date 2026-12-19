@@ -46,6 +46,7 @@ import { TokenLedger, type TokenLedgerPolicy } from "@cocore/exchange/token-bala
 import { startAutoresponder } from "./autorespond.ts";
 import { createReceiptPipeline, type ReconcileOptions } from "./receipt-pipeline.ts";
 import { makePdsBackedResolver } from "./resolve-record.ts";
+import { closeServer, createShutdown } from "./shutdown.ts";
 
 // Optional secret: read as Redacted (never serializes into logs/traces)
 // and, to match the old `if (process.env[X])` truthiness, treat an empty
@@ -321,9 +322,28 @@ const ALLOW_WIPE = CONFIG.allowWipe === "1";
 // a page that turns over slowly; memoize per-limit for a short TTL.
 const LEADERBOARD_TTL_MS = CONFIG.leaderboardTtlMs;
 
+// Clean stop on SIGTERM/SIGINT (see shutdown.ts). The whole stop has to fit
+// inside the grace period the runtime allows between SIGTERM and SIGKILL;
+// Docker's default is 10 s, so the budget stays under that. Requests in
+// flight get HTTP_DRAIN_MS to finish before their connections are dropped.
+const STOP_TIMEOUT_MS = 8_000;
+const HTTP_DRAIN_MS = 5_000;
+
 async function main() {
+  // Registered before anything is opened, so a stop during boot still closes
+  // what is open. This process is PID 1 in its container, where a signal
+  // without a handler is ignored: with no handler here every stop waited for
+  // the kill, which left the SQLite files to be recovered on the next start.
+  // That is still what happens to a signal that arrives before this line
+  // runs, while the imports above are loading (the first half second or so).
+  const shutdown = createShutdown({ timeoutMs: STOP_TIMEOUT_MS });
+  for (const signal of ["SIGTERM", "SIGINT"] as const) {
+    process.on(signal, () => void shutdown.run(signal));
+  }
+
   const firehose = new Firehose();
   const store = new Store(DB_PATH);
+  shutdown.onClose("appview db", () => store.db.close());
 
   // 1. AppView indexer.
   const indexer = new Indexer(store);
@@ -369,6 +389,8 @@ async function main() {
       },
     });
     relay.start();
+    const startedRelay = relay;
+    shutdown.onStop("relay intake", () => startedRelay.stop());
     console.error(
       `relay: subscribed to ${RELAY_URL} cursor=${initialCursor ?? "head"} unauthenticatedCommits=${RELAY_UNAUTHENTICATED}`,
     );
@@ -404,6 +426,10 @@ async function main() {
       },
     });
     jetstream.start();
+    // Its stop() lets the event in hand finish and persists the cursor, so
+    // it has to complete before the appview db closes.
+    const startedJetstream = jetstream;
+    shutdown.onStop("jetstream intake", () => startedJetstream.stop());
     console.error(
       `jetstream: intake started mode=${INTAKE_MODE} cursor=${storedCursor ?? "1h lookback"} services=${JETSTREAM_SERVICES.length > 0 ? JETSTREAM_SERVICES.join(",") : "default"}`,
     );
@@ -522,6 +548,7 @@ async function main() {
   // which resets on restart and can't stop a second receipt from re-spending
   // one authorization. Same handle → both live in one sqlite file.
   const ledgerDb = new Database(TOKEN_LEDGER_DB);
+  shutdown.onClose("token ledger db", () => ledgerDb.close());
   const exchange = new Exchange({
     exchangeDid: EXCHANGE_DID,
     feePolicy,
@@ -731,6 +758,7 @@ async function main() {
   }
 
   const accountStore = APPVIEW_DID ? new AccountStore(ACCOUNT_DB) : undefined;
+  if (accountStore) shutdown.onClose("account db", () => accountStore.db.close());
   // Build BOTH AppView views from ONE set of shared resources (single OAuth
   // client + session store + PairStore). `full` includes the shared-secret
   // /internal/* endpoints; `public` excludes them. We serve `full` on the
@@ -785,6 +813,7 @@ async function main() {
   const appviewFull = await makeNodeHandler(appview.full, { serviceName: "cocore-appview" });
   const appviewServer = createServer(appviewFull);
   await new Promise<void>((r) => appviewServer.listen(APPVIEW_PORT, r));
+  shutdown.onStop("appview http", () => closeServer(appviewServer, HTTP_DRAIN_MS));
   console.error(
     `appview-api: listening on :${APPVIEW_PORT} db=${DB_PATH}` +
       (APPVIEW_DID ? ` account=on(aud=${APPVIEW_DID} db=${ACCOUNT_DB})` : ""),
@@ -1264,6 +1293,7 @@ async function main() {
   const bridgeHandler = await makeNodeHandler(bridgeApp, { serviceName: "cocore-services" });
   const bridge = createServer(bridgeHandler);
   await new Promise<void>((r) => bridge.listen(PORT, r));
+  shutdown.onStop("bridge http", () => closeServer(bridge, HTTP_DRAIN_MS));
   console.error(`bridge: listening on :${PORT}`);
 
   await new Promise(() => {});

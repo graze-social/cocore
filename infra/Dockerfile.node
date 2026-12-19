@@ -2,7 +2,9 @@
 #
 # Build args:
 #   WORKSPACE   directory of the workspace to run (e.g. infra/services)
-#   START_CMD   aube script to invoke (default: start)
+#
+# The container runs `node --experimental-strip-types src/main.ts` in that
+# directory: the same command as the workspace's `start` script.
 #
 # Run with:
 #   docker build -f infra/Dockerfile.node \
@@ -41,16 +43,22 @@ WORKDIR /repo
 COPY --from=builder /usr/local/bin/aube /usr/local/bin/aube
 COPY --from=builder /repo /repo
 ARG WORKSPACE=infra/services
-ARG START_CMD=start
 ENV NODE_ENV=production
 ENV COCORE_WORKSPACE=$WORKSPACE
-ENV COCORE_START_CMD=$START_CMD
 WORKDIR /repo/$WORKSPACE
-# `--no-install` skips aube's auto-install check. `aube install -P` in the
-# builder leaves no install-state record (`node_modules/.aube-state`), so
-# without the flag `aube run` reports "install state not found" and installs
-# everything again. This stage has no package store to reuse, so that meant
-# downloading every package from the npm registry at each container start.
-# The `node_modules` copied from the builder already holds what the start
-# script needs.
-CMD ["sh", "-c", "aube run --no-install $COCORE_START_CMD"]
+# Run node directly, as the container's process 1, instead of through
+# `aube run start`. Two reasons:
+#
+#   * Signals. Under `sh -c "aube run ..."` a stop's SIGTERM went to `sh`,
+#     which ignores it, and aube does not pass signals on to the script it
+#     runs. Nothing could shut down cleanly; every stop waited for SIGKILL.
+#     As process 1, node receives the signal and `infra/services` handles it
+#     (src/shutdown.ts). A workspace with no handler still waits for the kill.
+#   * No install at start. `aube install -P` in the builder leaves no
+#     install-state record (`node_modules/.aube-state`), so a plain `aube run`
+#     reports "install state not found" and installs every package again from
+#     the npm registry before it starts the script.
+#
+# Keep this in step with the `start` script of the workspaces built from this
+# file (infra/services, infra/mock-provider).
+CMD ["node", "--experimental-strip-types", "src/main.ts"]

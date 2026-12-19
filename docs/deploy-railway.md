@@ -258,12 +258,22 @@ route it through the public edge (slower + subject to edge connection churn).
   If `aube install` locally produces a non-trivial diff to
   `pnpm-lock.yaml`, the deploy will fail with `lockfile is out of date
   with package.json`. Commit the regenerated lockfile.
-- **No install at start** — the services image starts with
-  `aube run --no-install start`, so a container start uses the
-  `node_modules` built into the image and needs nothing from the npm
-  registry. Keep the flag: the image installs with `-P`, which leaves no
-  install record, and without the flag aube installs every package again
-  at each start (about 140 MB from the registry, 10 to 35 seconds).
+- **No install at start** — the services image runs
+  `node --experimental-strip-types src/main.ts` directly, so a container
+  start uses the `node_modules` built into the image and needs nothing from
+  the npm registry. Do not go back to `aube run start` there: the image
+  installs with `-P`, which leaves no install record, and `aube run` then
+  installs every package again at each start (about 140 MB from the
+  registry, 10 to 35 seconds).
+- **Clean stop needs draining time** — on SIGTERM `services` stops its HTTP
+  listeners and intakes, closes its SQLite databases and exits 0. That
+  normally takes well under a second; requests still in flight get 5
+  seconds, and the whole stop is capped at 8. Railway sends SIGTERM and by
+  default waits 0 seconds before SIGKILL, so the stop is only clean when the
+  service has draining time: `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` (or
+  `deploy.drainingSeconds` in `railway.json`) of 10 or more. Without it the
+  process is killed mid-stop, as it always was, and SQLite recovers from
+  its journal on the next start.
 - **SQLite + replicas** — `services` uses SQLite via the volume, which
   caps it to one replica. Switch to Postgres before scaling out.
 - **Closed-loop credits** — settlement runs entirely through the
