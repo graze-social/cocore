@@ -143,6 +143,27 @@ describe("devicePair routes: application metadata", () => {
       },
     );
   });
+
+  it("behind an appending proxy, a caller cannot dodge the limit by rewriting its own header", async () => {
+    await withAppviewServer(
+      router({
+        rateLimits: { windowMs: 60_000, start: 2, describe: 100, confirm: 100 },
+        trustedProxyHops: 1,
+      }),
+      async (base) => {
+        // What the proxy forwards: whatever the caller sent, then the peer it saw.
+        const hit = (claimed: string, peer: string) =>
+          fetch(`${base}/xrpc/dev.cocore.devicePair.start`, {
+            method: "POST",
+            headers: { "x-forwarded-for": `${claimed}, ${peer}` },
+          });
+        expect((await hit("1.1.1.1", "203.0.113.9")).status).toBe(200);
+        expect((await hit("2.2.2.2", "203.0.113.9")).status).toBe(200);
+        expect((await hit("3.3.3.3", "203.0.113.9")).status).toBe(429); // same peer, new claim
+        expect((await hit("3.3.3.3", "203.0.113.10")).status).toBe(200); // a different peer is unaffected
+      },
+    );
+  });
 });
 
 describe("devicePair routes: registered applications (appDid)", () => {

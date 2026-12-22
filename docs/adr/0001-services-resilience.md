@@ -1,6 +1,6 @@
 # ADR 0001 — Making the central `services` resilient
 
-Status: accepted (phased). Last updated 2026-06-15.
+Status: accepted (phased). Last updated 2026-12-19.
 
 ## Why this exists
 
@@ -53,6 +53,18 @@ Failure modes that follow from that shape:
 - **CI container smoke test.** CI now `docker build`s the services image,
   **boots it**, and probes `/healthz` — catching build-fine/crash-at-startup
   deploys (the `aube deploy` failure mode) before merge.
+- **No install at start.** The services image runs
+  `node --experimental-strip-types src/main.ts` directly instead of
+  `aube run start`. aube found no install record in the image
+  (`aube install -P` does not write one) and installed every package again
+  from the npm registry at each container start: the boot-time install behind
+  the first outage above. A start now needs nothing from the registry.
+- **Clean stop.** With node as the container's process 1, a stop's SIGTERM
+  reaches it (under `sh -c "aube run ..."` it never did, and every stop waited
+  for SIGKILL). `infra/services/src/shutdown.ts` then stops the HTTP listeners
+  and the relay and Jetstream intakes, closes the three SQLite databases and
+  exits 0. The host has to allow time for it: see "Clean stop needs draining
+  time" in [deploy-railway.md](../deploy-railway.md).
 - **Preview-deploy discipline.** Any `infra/` or Dockerfile change goes
   through a Railway preview deploy before `main`. No exceptions — both
   outages would have been caught here.

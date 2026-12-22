@@ -8,10 +8,18 @@
 // failure. These tests pin both reconnect paths deterministically (no socket,
 // no real backoff) via Schedule.recurs.
 
-import { describe, expect, it } from "vitest";
+import { createServer, type AddressInfo, type Socket } from "node:net";
+
+import { Firehose } from "@cocore/sdk";
+import { describe, expect, it, vi } from "vitest";
 import { Effect, Schedule } from "effect";
 
-import { RelayStreamEnded, describeRelayError, superviseRelay } from "./relay-firehose.ts";
+import {
+  RelayFirehose,
+  RelayStreamEnded,
+  describeRelayError,
+  superviseRelay,
+} from "./relay-firehose.ts";
 
 describe("superviseRelay", () => {
   it("reconnects after a CLEAN stream end (the bug: success used to stop the fiber)", async () => {
@@ -79,5 +87,44 @@ describe("describeRelayError", () => {
     expect(describeRelayError(new Error("boom", { cause: "a string" }))).toBe(
       "boom cause=a string",
     );
+  });
+});
+
+describe("RelayFirehose.stop", () => {
+  // A clean process stop calls stop() whatever the relay is doing. While the
+  // socket is still connecting, the abort surfaces from the WebSocket library
+  // as "WebSocket was closed before the connection was established", not as
+  // an AbortError, and @atproto/sync's destroy() then never resolves. stop()
+  // used to wait on it forever.
+  it("returns when it lands while the socket is still connecting", async () => {
+    // Accepts the TCP connection and never answers the WebSocket handshake,
+    // so the client stays in CONNECTING for as long as the test needs.
+    const sockets = new Set<Socket>();
+    const server = createServer((socket) => {
+      sockets.add(socket);
+      socket.on("error", () => {});
+      socket.on("close", () => sockets.delete(socket));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const { port } = server.address() as AddressInfo;
+    try {
+      const relay = new RelayFirehose({
+        service: `ws://127.0.0.1:${port}`,
+        out: new Firehose(),
+        unauthenticatedCommits: true,
+      });
+      relay.start();
+      await vi.waitFor(() => expect(sockets.size).toBe(1));
+
+      const stopped = await Promise.race([
+        relay.stop().then(() => true),
+        new Promise<boolean>((r) => setTimeout(() => r(false), 2_000)),
+      ]);
+
+      expect(stopped).toBe(true);
+    } finally {
+      for (const socket of sockets) socket.destroy();
+      await new Promise((r) => server.close(r));
+    }
   });
 });

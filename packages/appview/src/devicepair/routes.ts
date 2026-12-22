@@ -92,6 +92,10 @@ export interface DevicePairContext {
   returnHosts?: readonly string[];
   /** Override the per-client budgets (tests). */
   rateLimits?: DevicePairRateLimits;
+  /** How many proxies in front append to `x-forwarded-for`
+   *  (`COCORE_TRUSTED_PROXY_HOPS`); decides which entry a client is counted
+   *  under. Undefined → 0, the first entry. See `clientKey`. */
+  trustedProxyHops?: number;
   /** Resolves `appDid` → the app's registration record and verifies return
    *  hosts. Defaults to live plc/web + https resolution; tests inject one. */
   appResolver?: AppResolver;
@@ -123,11 +127,11 @@ const rateLimited = err(429, {
 
 /** Consume one unit of `limiter` for the calling client; Some(response) when
  *  over budget. */
-const consume = (limiter: RateLimiter) =>
+const consume = (limiter: RateLimiter, trustedProxyHops: number) =>
   Effect.gen(function* () {
     const fwd = yield* header("x-forwarded-for");
     const real = yield* header("x-real-ip");
-    return limiter.allow(clientKey(fwd, real));
+    return limiter.allow(clientKey(fwd, real, trustedProxyHops));
   });
 
 export function buildDevicePairRouter(
@@ -135,6 +139,7 @@ export function buildDevicePairRouter(
   ctx: DevicePairContext,
 ): HttpRouter.HttpRouter<never, never> {
   const limits = ctx.rateLimits ?? DEFAULT_RATE_LIMITS;
+  const proxyHops = ctx.trustedProxyHops ?? 0;
   const startLimiter = createRateLimiter(limits.start, limits.windowMs);
   const describeLimiter = createRateLimiter(limits.describe, limits.windowMs);
   const confirmLimiter = createRateLimiter(limits.confirm, limits.windowMs);
@@ -194,7 +199,7 @@ export function buildDevicePairRouter(
       Effect.gen(function* () {
         const req = yield* HttpServerRequest.HttpServerRequest;
         if (req.method !== "POST") return err(405, { error: "MethodNotAllowed" });
-        if (!(yield* consume(startLimiter))) return rateLimited;
+        if (!(yield* consume(startLimiter, proxyHops))) return rateLimited;
         // The CLI sends no body at all; an app sends JSON. Anything
         // unparseable is treated as "no metadata", never as an error, so a
         // requester that sends a stray content-type still gets paired.
@@ -209,7 +214,7 @@ export function buildDevicePairRouter(
     HttpRouter.get(
       "/xrpc/dev.cocore.devicePair.describe",
       Effect.gen(function* () {
-        if (!(yield* consume(describeLimiter))) return rateLimited;
+        if (!(yield* consume(describeLimiter, proxyHops))) return rateLimited;
         const sp = yield* searchParams;
         const userCode = (sp.get("userCode") ?? "").trim().toUpperCase();
         if (!userCode) return err(400, { error: "InvalidRequest", message: "missing userCode" });
@@ -246,7 +251,7 @@ export function buildDevicePairRouter(
     HttpRouter.post(
       "/xrpc/dev.cocore.devicePair.confirm",
       Effect.gen(function* () {
-        if (!(yield* consume(confirmLimiter))) return rateLimited;
+        if (!(yield* consume(confirmLimiter, proxyHops))) return rateLimited;
         const token = yield* bearer;
         const auth = yield* Effect.promise(() =>
           verifyServiceAuthToken(token, {

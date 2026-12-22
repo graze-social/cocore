@@ -233,3 +233,10 @@ metadata so the approve screen can say who is asking.
 `dev.cocore.devicePair.describe?userCode=…` is the public read the approve screen
 uses; it echoes only what you sent at `start`. All three unauthenticated endpoints
 are rate-limited per client IP.
+
+The client IP is read from `X-Forwarded-For`. By default that is its first
+entry, which is right behind an edge that replaces whatever the caller sent. If
+the proxies in front append to the header instead, set
+`COCORE_TRUSTED_PROXY_HOPS` on the AppView to how many of them there are (usually
+`1`): the limit then counts the address the outermost proxy saw, not one the
+caller wrote.

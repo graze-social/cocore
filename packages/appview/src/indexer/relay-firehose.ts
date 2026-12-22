@@ -235,7 +235,8 @@ export class RelayFirehose {
   private connectOnce(): Effect.Effect<void, unknown> {
     return Effect.async<void, unknown>((resume) => {
       let settled = false;
-      this.inner.start().then(
+      const attempt = this.inner.start();
+      attempt.then(
         () => {
           if (!settled) {
             settled = true;
@@ -251,7 +252,17 @@ export class RelayFirehose {
       );
       return Effect.promise(async () => {
         settled = true;
-        await this.inner.destroy();
+        // `destroy()` aborts the subscription, then waits for `start()` to
+        // see an AbortError. An abort that lands while the socket is still
+        // connecting surfaces as "WebSocket was closed before the connection
+        // was established" instead: `start()` rejects and `destroy()` never
+        // resolves. The attempt is over once `start()` settles either way,
+        // so wait for whichever comes first.
+        const over = attempt.then(
+          () => {},
+          () => {},
+        );
+        await Promise.race([this.inner.destroy(), over]);
       });
     }).pipe(
       Effect.withSpan("relay.subscribe", { attributes: { "relay.service": this.opts.service } }),
