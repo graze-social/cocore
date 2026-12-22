@@ -253,6 +253,24 @@ CREATE INDEX IF NOT EXISTS records_repo_idx ON records(repo);
 -- order and stop at LIMIT. Superset of records_collection_idx, but that one
 -- is left in place to avoid churn on existing deployments.
 CREATE INDEX IF NOT EXISTS records_collection_indexed_idx ON records(collection, indexed_at);
+-- "Earliest / latest record of one repo" (listAccounts' joinedAt and
+-- lastActivityAt). records_repo_idx does not carry indexed_at, so with only
+-- that index a per-repo MIN/MAX has to fetch every row of the repo from the
+-- table, bodies and all. This one answers either end with a single seek.
+--
+-- It is a PARTIAL index on a condition every row meets (indexed_at is TEXT
+-- NOT NULL, and every text is >= ''), so it holds every row, but SQLite only
+-- considers it for a query that states that same condition. That is on
+-- purpose. A plain index on (repo, indexed_at) is offered to every lookup
+-- by repo in this file, and SQLite, which has no statistics table to go on
+-- here, took it for one that also names a collection: the profile page's
+-- machine list (collection = ? AND repo = ? ORDER BY indexed_at) then
+-- walked all of a busy provider's rows where it used to walk one
+-- collection's. Measured on a copy of a live index with the plain form,
+-- for the busiest provider: 0.04ms before, 93ms after. With the partial
+-- form no other statement's plan changes.
+CREATE INDEX IF NOT EXISTS records_repo_indexed_idx
+  ON records(repo, indexed_at) WHERE indexed_at >= '';
 
 CREATE TABLE IF NOT EXISTS cursor (
   k TEXT PRIMARY KEY,
@@ -349,18 +367,25 @@ export class Store {
    *
    *  Pulled out so {@link listAccounts} can exclude them with a literal set
    *  instead of a correlated subquery that JSON-parses the viewer's friend
-   *  records once per candidate row. Scoped by `repo` + `collection`, both of
-   *  which the records table indexes, so this is a small indexed read no
-   *  matter how large the directory grows. Rows with a malformed or missing
-   *  `subject` are skipped rather than yielding nulls into the filter. */
+   *  records once per candidate row. Rows with a malformed or missing
+   *  `subject` are skipped rather than yielding nulls into the filter.
+   *
+   *  Both `repo` and `collection` are indexed, each on its own, and SQLite
+   *  must pick one. Left to itself (there is no statistics table) it picks
+   *  the repo index, which reads every record the viewer has ever written to
+   *  find the handful that are friend records: about 75ms, on a copy of a
+   *  live index, for a provider with 158k records. `INDEXED BY` sends it
+   *  through the collection instead. Friend records are few across the whole
+   *  network (329 in that copy, read in 0.05ms) and, unlike a provider's
+   *  records, do not grow with every job served. */
   listViewerFriendSubjects(viewerDid: string): string[] {
     if (!viewerDid) return [];
     const rows = this.db
       .prepare(
         `SELECT json_extract(body, '$.subject') AS subject
-           FROM records
-          WHERE repo = ?
-            AND collection = 'dev.cocore.account.friend'`,
+           FROM records INDEXED BY records_collection_indexed_idx
+          WHERE collection = 'dev.cocore.account.friend'
+            AND repo = ?`,
       )
       .all(viewerDid) as Array<{ subject: unknown }>;
     const out: string[] = [];
@@ -495,7 +520,11 @@ export class Store {
     // dormant sinks. (We could narrow this to compute records if
     // pure-touch activity proves noisy; flatlining the dormant set
     // by ANY indexed record is the right v1 signal.)
-    const orderColumn = sortBy === "newest" ? "m.joinedAt" : "a.lastActivityAt";
+    //
+    // Ties (two members indexed in the same second, which a backfill
+    // produces by the hundred) break on the DID, so that LIMIT/OFFSET
+    // pages neither repeat nor skip a member.
+    const orderColumn = sortBy === "newest" ? "m.joinedAt" : "m.lastActivityAt";
 
     const filterClauses: string[] = [];
     const params: Array<string | number> = [];
@@ -539,29 +568,81 @@ export class Store {
     }
     const where = filterClauses.length === 0 ? "" : `WHERE ${filterClauses.join(" AND ")}`;
 
-    // Count first — we need the total for "page N of M" UI.
+    // The candidate set, built by SEEKING, never by scanning.
     //
-    // The base `members` CTE is the candidate set: every distinct
-    // repo that's published ANY dev.cocore.* record. `joinedAt` is
-    // their earliest-indexed record, which is signup-time when
-    // their first record is a profile (the common case for users
-    // who hit the console) or first-activity-time for power users
-    // who came in via the API.
-    const countSql = `
-      WITH members AS (
-        SELECT repo, MIN(indexed_at) AS joinedAt
-        FROM records WHERE collection LIKE 'dev.cocore.%'
-        GROUP BY repo
+    // `members` is every repo that has published ANY dev.cocore.* record.
+    // `joinedAt` is their earliest such record, which is signup-time when
+    // their first record is a profile (the common case for users who hit
+    // the console) or first-activity-time for power users who came in via
+    // the API. `lastActivityAt` is their latest record of any collection.
+    //
+    // This used to be two `GROUP BY repo` passes over `records`
+    // (MIN(indexed_at) and MAX(indexed_at)), run once for the count and
+    // once more for the page. `records` holds every job, payment
+    // authorization, attestation and receipt on the network, so those
+    // passes read the whole table to answer a question about a few hundred
+    // members — and `better-sqlite3` is synchronous, so the AppView's single
+    // event loop answered nothing else meanwhile (the same failure as the
+    // `excludeViewerFriends` subquery above). Measured on a copy of a live
+    // index, 367k records for 361 members: 1.3s per call, every call,
+    // whatever the `limit`, with `/healthz` waiting behind each one.
+    //
+    // Now the cost follows the number of MEMBERS, not of records:
+    //   - `repos` walks the distinct repos with one index seek each (the
+    //     recursive step asks for "the next repo after this one") instead
+    //     of reading every record to find them;
+    //   - each member's two timestamps are the two ends of its range in
+    //     `records_repo_indexed_idx (repo, indexed_at)`: one seek each. The
+    //     `LIKE` on the joinedAt side is checked against the first row and
+    //     passes at once, because nothing but dev.cocore.* is indexed
+    //     today; it stays so the meaning does not change if that ever does.
+    // The same copy answers in under 10ms.
+    //
+    // `indexed_at >= ''` is true of every row. It is there because the index
+    // is partial on exactly that condition (see SCHEMA for why), and a
+    // partial index is only usable by a query that states its condition.
+    //
+    // `INDEXED BY` and `MATERIALIZED` pin the plan. Without them SQLite is
+    // free to walk a repo's rows through `records_repo_idx` and sort them,
+    // or to probe `profiles` once per member through the repo index — each
+    // of which is the full read again. `INDEXED BY` also turns a missing or
+    // unusable index into an error at the first call rather than a silent
+    // return to the slow plan.
+    const directoryCtes = `
+      WITH RECURSIVE repos(repo) AS (
+        SELECT MIN(repo) FROM records
+        UNION ALL
+        SELECT (SELECT MIN(repo) FROM records WHERE repo > repos.repo)
+        FROM repos WHERE repos.repo IS NOT NULL
       ),
-      provider_counts AS (
+      members AS MATERIALIZED (
+        SELECT repo, joinedAt, lastActivityAt FROM (
+          SELECT
+            r.repo AS repo,
+            (SELECT indexed_at FROM records INDEXED BY records_repo_indexed_idx
+              WHERE repo = r.repo AND indexed_at >= ''
+                AND collection LIKE 'dev.cocore.%'
+              ORDER BY indexed_at ASC LIMIT 1) AS joinedAt,
+            (SELECT indexed_at FROM records INDEXED BY records_repo_indexed_idx
+              WHERE repo = r.repo AND indexed_at >= ''
+              ORDER BY indexed_at DESC LIMIT 1) AS lastActivityAt
+          FROM repos r WHERE r.repo IS NOT NULL
+        ) WHERE joinedAt IS NOT NULL
+      ),
+      profiles AS MATERIALIZED (
+        SELECT repo, body AS profileBody
+        FROM records WHERE collection = 'dev.cocore.account.profile'
+      ),
+      provider_counts AS MATERIALIZED (
         SELECT repo, COUNT(*) AS providerCount
         FROM records WHERE collection = 'dev.cocore.compute.provider'
         GROUP BY repo
-      ),
-      profiles AS (
-        SELECT repo, body AS profileBody
-        FROM records WHERE collection = 'dev.cocore.account.profile'
       )
+    `;
+
+    // Count first — we need the total for "page N of M" UI.
+    const countSql = `
+      ${directoryCtes}
       SELECT COUNT(*) AS n FROM members m
       LEFT JOIN provider_counts pc USING (repo)
       LEFT JOIN profiles p USING (repo)
@@ -570,37 +651,18 @@ export class Store {
     const total = (this.db.prepare(countSql).get(...params) as { n: number }).n;
 
     const sql = `
-      WITH members AS (
-        SELECT repo, MIN(indexed_at) AS joinedAt
-        FROM records WHERE collection LIKE 'dev.cocore.%'
-        GROUP BY repo
-      ),
-      activity AS (
-        SELECT repo, MAX(indexed_at) AS lastActivityAt
-        FROM records
-        GROUP BY repo
-      ),
-      profiles AS (
-        SELECT repo, body AS profileBody
-        FROM records WHERE collection = 'dev.cocore.account.profile'
-      ),
-      provider_counts AS (
-        SELECT repo, COUNT(*) AS providerCount
-        FROM records WHERE collection = 'dev.cocore.compute.provider'
-        GROUP BY repo
-      )
+      ${directoryCtes}
       SELECT
         m.repo AS did,
         m.joinedAt,
-        a.lastActivityAt,
+        m.lastActivityAt,
         p.profileBody,
         COALESCE(pc.providerCount, 0) AS providerCount
       FROM members m
-      LEFT JOIN activity a USING (repo)
       LEFT JOIN profiles p USING (repo)
       LEFT JOIN provider_counts pc USING (repo)
       ${where}
-      ORDER BY ${orderColumn} DESC
+      ORDER BY ${orderColumn} DESC, m.repo ASC
       LIMIT ? OFFSET ?
     `;
     const rows = this.db.prepare(sql).all(...params, limit, offset) as Array<{
