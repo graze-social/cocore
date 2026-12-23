@@ -12,12 +12,22 @@
 import AppKit
 import SwiftUI
 
+/// Counts how many times the wizard window has been shown. The window (and
+/// the view's step state) is reused across opens, so the view watches this to
+/// re-decide where it should start each time, rather than trusting whatever
+/// step an earlier visit left behind.
+@MainActor
+final class WizardPresentation: ObservableObject {
+    @Published var shows = 0
+}
+
 @MainActor
 final class SecureModeWizardController {
     private var window: NSWindow?
     private let state: AppState
     private let updater: Updater
     private let onReauth: () -> Void
+    private let presentation = WizardPresentation()
 
     init(
         state: AppState,
@@ -34,6 +44,7 @@ final class SecureModeWizardController {
             let view = SecureModeWizardView(
                 state: state,
                 updater: updater,
+                presentation: presentation,
                 close: { [weak self] in self?.window?.close() },
                 onReauth: { [weak self] in
                     self?.window?.close()
@@ -48,6 +59,7 @@ final class SecureModeWizardController {
             window = w
         }
         if let w = window { WindowActivation.present(w) }
+        presentation.shows += 1
     }
 }
 
@@ -111,14 +123,41 @@ enum HardwareID {
 
 // MARK: - enrollment detection
 
+/// What `profiles status -type enrollment` says about this Mac.
+struct EnrollmentStatus: Equatable {
+    /// The "MDM enrollment:" line says yes.
+    var enrolled: Bool
+    /// Lower-case host of the "MDM server:" line — the address this Mac's
+    /// management profile was issued with. Nil when the line is absent (not
+    /// enrolled) or doesn't parse.
+    var serverHost: String?
+
+    static let notEnrolled = EnrollmentStatus(enrolled: false, serverHost: nil)
+}
+
 /// Reads MDM enrollment state via `profiles status -type enrollment`. The
 /// app can only detect; the user must Allow + Touch-ID the install.
 enum EnrollmentProbe {
     /// True once this Mac reports an enrolled (MDM) configuration. We match
     /// the strings `profiles status` prints when an enrollment is present.
     static func isEnrolled() -> Bool {
+        status().enrolled
+    }
+
+    /// One run of `profiles status`, read for both facts: whether this Mac is
+    /// enrolled, and at which address. A failed run reads as not enrolled.
+    static func status() -> EnrollmentStatus {
         let (status, out) = run("/usr/bin/profiles", ["status", "-type", "enrollment"])
-        guard status == 0 else { return false }
+        guard status == 0 else { return .notEnrolled }
+        return parse(out)
+    }
+
+    /// Pure parse of the command's output (no I/O, so it's testable).
+    static func parse(_ output: String) -> EnrollmentStatus {
+        EnrollmentStatus(enrolled: parseEnrolled(output), serverHost: parseServerHost(output))
+    }
+
+    static func parseEnrolled(_ output: String) -> Bool {
         // Parse the "MDM enrollment:" line specifically (case-insensitive).
         // The previous looser fallback (`contains("enrolled") && !contains("not
         // enrolled")`) matched the "Enrolled via DEP: No" line that `profiles
@@ -128,13 +167,29 @@ enum EnrollmentProbe {
         // (ticket br_23e56917). Must stay in agreement with the agent's check
         // (provider/src/mda_loader.rs `mdm_enrolled`), which drives the actual
         // attestation flow.
-        for line in out.lowercased().split(separator: "\n") {
+        // Split on any newline: Swift reads "\r\n" as ONE character, so
+        // splitting on "\n" alone would never separate CRLF-ended lines.
+        for line in output.lowercased().split(whereSeparator: \.isNewline) {
             let l = line.trimmingCharacters(in: .whitespaces)
             if l.hasPrefix("mdm enrollment:") {
                 return l.contains("yes")
             }
         }
         return false
+    }
+
+    /// Host of the "MDM server:" line, e.g. `MDM server: https://<host>/mdm`.
+    /// Case-insensitive like the enrollment line above, for the same reason:
+    /// the phrasing has shifted across macOS releases.
+    static func parseServerHost(_ output: String) -> String? {
+        let prefix = "mdm server:"
+        for line in output.lowercased().split(whereSeparator: \.isNewline) {
+            let l = line.trimmingCharacters(in: .whitespaces)
+            if l.hasPrefix(prefix) {
+                return ManagementAddress.host(of: String(l.dropFirst(prefix.count)))
+            }
+        }
+        return nil
     }
 
     private static func run(_ tool: String, _ args: [String]) -> (Int32, String) {
@@ -288,6 +343,7 @@ struct AttestationDiagnostic {
 struct SecureModeWizardView: View {
     @ObservedObject var state: AppState
     @ObservedObject var updater: Updater
+    @ObservedObject var presentation: WizardPresentation
     let close: () -> Void
     /// Route to the sign-in flow. Used when the agent's publish session is
     /// dead — attesting is pointless until it's restored.
@@ -300,8 +356,12 @@ struct SecureModeWizardView: View {
     /// "requested, will land in the background" rather than a red failure. It
     /// lives AFTER `done` so the linear `skipStep` sequence (intro→…→done) is
     /// unchanged — `pending` is only reached by an explicit `advance(to:)`.
+    /// `removeProfile` is the same kind of off-sequence step: this Mac is
+    /// enrolled at an address co/core no longer uses, so the old profile has to
+    /// come off before it can enroll again. Reached only by an explicit
+    /// `advance(to:)`, and left for `enroll` once the profile is gone.
     enum Step: Int {
-        case intro, updating, enroll, attesting, done, pending
+        case intro, updating, enroll, attesting, done, pending, removeProfile
     }
 
     @State private var step: Step = .intro
@@ -363,8 +423,53 @@ struct SecureModeWizardView: View {
         }
         .frame(width: 540, height: 600)
         .brandStyled()
-        .onAppear { fastPathIfAlreadyEnrolled() }
+        .onAppear { routeOnPresent() }
+        // The window is reused, so also re-route on every later open.
+        .onReceive(presentation.$shows.dropFirst()) { _ in routeOnPresent() }
         .onDisappear { pollTask?.cancel() }
+    }
+
+    /// Decide where the wizard should start, each time its window is shown.
+    private func routeOnPresent() {
+        let enrollment = probeEnrollment()
+        if needsReenroll(enrollment) {
+            // Whatever step an earlier visit left on screen (even "done"), the
+            // honest place to be is "remove the old profile first". Restarting
+            // is harmless: it just restarts the poll for the profile's removal.
+            NSLog("cocore: Secure Mode wizard opened on a Mac enrolled at a former management address — remove-first")
+            beginRemoveProfileStep()
+            return
+        }
+        if step == .removeProfile {
+            // The old profile went away while the window was closed.
+            continueAfterProfileRemoved(enrollment)
+            return
+        }
+        if !enrollment.enrolled, [.attesting, .done, .pending].contains(step) {
+            // A step left over from an earlier visit that only makes sense on
+            // an enrolled Mac, and this one no longer is (the profile has been
+            // removed since). Start over rather than strand the owner on a
+            // stale "attesting" or "done" with no way to enroll.
+            NSLog("cocore: Secure Mode wizard reopened on a Mac that is no longer enrolled — starting over")
+            advance(to: .intro)
+            return
+        }
+        fastPathIfAlreadyEnrolled(enrollment)
+    }
+
+    /// Read this Mac's enrollment right now — the wizard acts on the live
+    /// answer, not the cached one — and keep the shared copy in step so the
+    /// Status pane and menu agree with what the wizard just saw.
+    private func probeEnrollment() -> EnrollmentStatus {
+        let enrollment = EnrollmentProbe.status()
+        if state.enrollment != enrollment { state.enrollment = enrollment }
+        return enrollment
+    }
+
+    /// Enrolled, but at an address co/core no longer uses (never true for a
+    /// Mac enrolled anywhere else, or when the console hasn't said).
+    private func needsReenroll(_ enrollment: EnrollmentStatus) -> Bool {
+        ManagementAddress.needsReenroll(enrollment: enrollment, policy: state.managementPolicy)
     }
 
     /// When the wizard opens on a Mac that's ALREADY MDM-enrolled (the owner
@@ -372,8 +477,8 @@ struct SecureModeWizardView: View {
     /// re-attesting — never re-issue an enrollment profile. This is the primary
     /// guard against re-adding a pending enrollment; `startEnrollStep` is the
     /// backstop if the user navigates there another way.
-    private func fastPathIfAlreadyEnrolled() {
-        guard step == .intro, EnrollmentProbe.isEnrolled() else { return }
+    private func fastPathIfAlreadyEnrolled(_ enrollment: EnrollmentStatus) {
+        guard step == .intro, enrollment.enrolled else { return }
         // Already hardware-attested (the advisor's VERIFIED standing, not a local
         // guess) → this Mac genuinely is in Secure Mode; show the real success
         // screen instead of re-running attestation and re-deriving a positive
@@ -423,7 +528,9 @@ struct SecureModeWizardView: View {
         HStack(spacing: 12) {
             // Skip is available on the in-progress steps — Secure Mode is
             // best-effort.
-            if !isTerminal {
+            // …except "remove the old profile": there is nothing to skip to —
+            // every later step needs it gone. "Not now" is the way out.
+            if !isTerminal, step != .removeProfile {
                 Button("Skip this step") { skipStep() }
                     .buttonStyle(.link)
             }
@@ -448,6 +555,7 @@ struct SecureModeWizardView: View {
         case .attesting: attestingStep
         case .done: doneStep
         case .pending: pendingStep
+        case .removeProfile: removeProfileStep
         }
     }
 
@@ -615,6 +723,49 @@ struct SecureModeWizardView: View {
         }
     }
 
+    /// Shown instead of enrolling/attesting when this Mac is enrolled at an
+    /// address co/core no longer uses. macOS won't let the app remove or
+    /// re-point a management profile, so all we can do is explain, open the
+    /// right pane, and watch for the profile to go — then carry on to enroll.
+    private var removeProfileStep: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Remove the old management profile")
+                .font(.title3).bold().foregroundStyle(Brand.accentText)
+            Text(
+                "co/core's device-management address has changed, and this Mac is still "
+                    + "enrolled at the old one. macOS doesn't let an installed profile be pointed "
+                    + "somewhere new, so the old profile has to come off before this Mac can "
+                    + "enroll again."
+            )
+            .fixedSize(horizontal: false, vertical: true)
+            Text(
+                state.trustLevel == .hardwareAttested
+                    ? "Until then, this Mac's current attestation keeps working but can't be "
+                        + "renewed, so Secure Mode would turn off when it expires."
+                    : "Until then, this Mac can't be hardware-attested."
+            )
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 6) {
+                Text("1. Click “Open Device Management”.")
+                Text(
+                    "2. Select the co/core profile (“co/core Secure Mode Enrollment”) and remove "
+                        + "it — the − button, or Remove. macOS may ask for your password."
+                )
+                Text("3. Come back here. We'll notice it's gone and take you on to enrolling again.")
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 10) {
+                Button("Open Device Management") { ManagementAddress.openDeviceManagement() }
+                    .buttonStyle(.borderedProminent).controlSize(.large)
+                Button("Check again") { recheckProfileRemoved() }
+            }
+            Text("Remove only the co/core profile. Leave any other profiles on this Mac as they are.")
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
     // MARK: step transitions
 
     private func advance(to next: Step) {
@@ -627,6 +778,9 @@ struct SecureModeWizardView: View {
 
     /// Skip the current step → move to the next, staying best-effort.
     private func skipStep() {
+        // Only the linear intro→…→done run is skippable; the off-sequence steps
+        // (`pending`, `removeProfile`) have no "next".
+        guard step.rawValue < Step.done.rawValue else { return }
         let next = Step(rawValue: step.rawValue + 1) ?? .done
         advance(to: next)
         if next == .updating { startUpdatingStep() }
@@ -658,7 +812,17 @@ struct SecureModeWizardView: View {
         // -new pending enrollment macOS prompts to install AGAIN, which is the
         // "keeps re-adding the pending enrollment" bug. Skip straight to
         // (re)attesting against the existing enrollment.
-        if EnrollmentProbe.isEnrolled() {
+        //
+        // One exception: enrolled at an address co/core no longer uses. That
+        // enrollment can't attest any more, and macOS won't install a second
+        // management profile over it — so the old one has to be removed first.
+        let enrollment = probeEnrollment()
+        if needsReenroll(enrollment) {
+            NSLog("cocore: Secure Mode wizard — enrolled at a former management address; old profile must be removed before re-enrolling")
+            beginRemoveProfileStep()
+            return
+        }
+        if enrollment.enrolled {
             NSLog("cocore: Secure Mode wizard — already MDM-enrolled, skipping re-enrollment")
             working = false
             progress = nil
@@ -736,7 +900,7 @@ struct SecureModeWizardView: View {
         pollTask = Task {
             let deadline = Date().addingTimeInterval(300) // 5 min
             while !Task.isCancelled, Date() < deadline {
-                if EnrollmentProbe.isEnrolled() {
+                if probeEnrollment().enrolled {
                     working = false
                     progress = nil
                     advance(to: .attesting)
@@ -754,9 +918,85 @@ struct SecureModeWizardView: View {
         }
     }
 
+    // MARK: off-sequence — remove the old profile, then enroll again
+
+    /// Show "remove the old profile" and watch for it to go.
+    private func beginRemoveProfileStep() {
+        // Re-enrolling is a commitment to Secure Mode, same as starting the
+        // enroll step: keep the durable intent so the app keeps surfacing this
+        // until it's actually done.
+        MenuBarController.setSecureModeDesired(true)
+        state.secureModeDesired = true
+        advance(to: .removeProfile)
+        working = true
+        progress = "Waiting for the old profile to be removed…"
+        pollForProfileRemoval()
+    }
+
+    /// "Check again": look right now; if it's still there, keep watching.
+    private func recheckProfileRemoved() {
+        let enrollment = probeEnrollment()
+        if needsReenroll(enrollment) {
+            beginRemoveProfileStep()
+        } else {
+            continueAfterProfileRemoved(enrollment)
+        }
+    }
+
+    /// Poll `profiles status` until this Mac is no longer enrolled at a former
+    /// address. Bounded, so a wizard left open doesn't probe forever; "Check
+    /// again" restarts it.
+    private func pollForProfileRemoval() {
+        pollTask?.cancel()
+        pollTask = Task {
+            let deadline = Date().addingTimeInterval(600)  // 10 min
+            while !Task.isCancelled, Date() < deadline {
+                let enrollment = await Task.detached { EnrollmentProbe.status() }.value
+                if Task.isCancelled { return }
+                if state.enrollment != enrollment { state.enrollment = enrollment }
+                if !needsReenroll(enrollment) {
+                    continueAfterProfileRemoved(enrollment)
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+            }
+            if !Task.isCancelled {
+                working = false
+                progress =
+                    "The old profile is still installed. Click “Check again” once you've removed it."
+            }
+        }
+    }
+
+    /// The Mac is no longer enrolled at a former address. Normally that means
+    /// the profile is gone, so hand over to the ordinary enroll step (the owner
+    /// clicks "Fetch & open the profile" as on a first run). If it reads as
+    /// enrolled at an address that's fine, there's nothing to install — attest.
+    private func continueAfterProfileRemoved(_ enrollment: EnrollmentStatus) {
+        NSLog(
+            "cocore: Secure Mode wizard — no longer enrolled at a former management address (enrolled=%@)",
+            enrollment.enrolled ? "yes" : "no")
+        if enrollment.enrolled {
+            advance(to: .attesting)
+            startAttestingStep()
+        } else {
+            advance(to: .enroll)
+            progress = "The old profile is gone. Now install the new one."
+        }
+    }
+
     // MARK: step 4 — attesting
 
     private func startAttestingStep() {
+        // A Mac enrolled at an address co/core no longer uses can't attest:
+        // the request would be queued for a Mac that never checks in there, and
+        // we'd report "pending" indefinitely. Whichever way the owner got here
+        // (fast path, Skip, "Check again now"), send them to remove the old
+        // profile instead.
+        if needsReenroll(probeEnrollment()) {
+            beginRemoveProfileStep()
+            return
+        }
         stepError = nil
         resetAttestDiagnostics()
         working = true

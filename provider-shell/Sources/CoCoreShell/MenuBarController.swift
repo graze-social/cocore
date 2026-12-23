@@ -31,6 +31,10 @@ final class MenuBarController {
     /// Mirrors the remote-stop marker; drives the menu's "stopped from the
     /// console" row. Only flips (and rebuilds) on a real transition.
     private var remotelyPausedShown = false
+    /// Mirrors "Secure Mode needs this Mac re-enrolled" (enrolled at an
+    /// address co/core no longer uses). Only flips — and logs, and rebuilds
+    /// the menu — on a real transition.
+    private var reenrollAlertShown = false
     /// True when WE stopped the agent because the owner's `active` switch
     /// read paused. Gates the reconciler's auto-restart so we only resurrect
     /// an agent we paused (never fight the schedule / a crash-restart).
@@ -166,6 +170,7 @@ final class MenuBarController {
                 // they're stuck — the same converge-and-surface discipline as
                 // the serve switch above.
                 await self?.reconcileConfidential()
+                await self?.state.refreshEnrollment()
                 self?.reconcileSecurePosture()
                 // Half-open probe for the restart circuit: if the agent is
                 // down but should be serving, ask the supervisor to start. The
@@ -196,6 +201,33 @@ final class MenuBarController {
         state.$creditsLast24h.sink { [weak self] _ in self?.rebuildMenu() }.store(in: &bag)
         updater.$status.sink { [weak self] _ in self?.rebuildMenu() }.store(in: &bag)
         updater.$notice.sink { [weak self] _ in self?.rebuildMenu() }.store(in: &bag)
+
+        // Secure Mode needs the owner when this Mac is enrolled at an address
+        // co/core no longer uses. That takes two inputs: the console's policy
+        // (fetched by the Updater, mirrored into AppState for the views) and
+        // this Mac's own enrollment (probed off the main thread). Delivered on
+        // the next main-queue turn so the menu rebuilds from the NEW values —
+        // @Published fires before the property is actually set.
+        updater.$managementPolicy
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] policy in
+                self?.state.managementPolicy = policy
+                self?.rebuildMenu()
+            }.store(in: &bag)
+        state.$enrollment
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.rebuildMenu() }.store(in: &bag)
+        Task { await state.refreshEnrollment() }
+        // The fix happens in System Settings, so re-check the moment the owner
+        // comes back to the app instead of waiting out the 30s timer.
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in await self?.state.refreshEnrollment() }
+        }
 
         // Surface a sustained agent crash loop in the menu (and stop the
         // silent respawn-behind-a-flat-ledger failure mode).
@@ -323,6 +355,16 @@ final class MenuBarController {
             menu.addItem(action(title: "Send bug report…", #selector(sendBugReport)))
             menu.addItem(.separator())
         }
+        if state.secureModeNeedsReenroll {
+            // This Mac is enrolled at an address co/core no longer uses, so
+            // its hardware attestation can't renew. The Mac still reports
+            // "enrolled", so nothing else would ever tell the owner — say it
+            // here. One short line (menu items don't wrap); the wizard explains
+            // and walks through remove-then-enroll.
+            menu.addItem(disabled("⚠ Secure Mode needs this Mac re-enrolled"))
+            menu.addItem(action(title: "Re-enroll this Mac…", #selector(openSecureModeWizard)))
+            menu.addItem(.separator())
+        }
         if remotelyPaused {
             menu.addItem(disabled("○ Paused"))
             menu.addItem(action(title: "Resume serving", #selector(startServing)))
@@ -349,7 +391,9 @@ final class MenuBarController {
         // Secure Mode + Confidential live inside "Open co/core…" → Status now,
         // not at the tray's top level — they're explained side-by-side there so
         // the two postures aren't confused. The tray stays short: serving,
-        // updates, open, quit.
+        // updates, open, quit. (The one exception is the "needs re-enrolled"
+        // alert above, which like the other ⚠ rows only appears when the owner
+        // has something to do.)
         menu.addItem(action(title: "Open co/core…", #selector(openMainWindow)))
         if let err = state.lastError, !err.isEmpty {
             // Catch-all for a surfaced error (e.g. a failed sign-in). Clip it
@@ -617,12 +661,8 @@ final class MenuBarController {
         alert.informativeText =
             "co/core will stop re-attesting this Mac. The management profile stays installed until you remove it: System Settings ▸ General ▸ Device Management ▸ select the co/core profile ▸ remove."
         alert.addButton(withTitle: "OK")
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preferences.configurationprofiles") {
-            alert.addButton(withTitle: "Open Device Management")
-            if alert.runModal() == .alertSecondButtonReturn { NSWorkspace.shared.open(url) }
-        } else {
-            alert.runModal()
-        }
+        alert.addButton(withTitle: "Open Device Management")
+        if alert.runModal() == .alertSecondButtonReturn { ManagementAddress.openDeviceManagement() }
     }
 
     /// Explicit "Retry now" for a confidential machine stuck in Applying… —
@@ -819,6 +859,22 @@ final class MenuBarController {
                 "cocore: secure-mode desired but not attested (enrolled=%@) — surfacing Securing…",
                 EnrollmentProbe.isEnrolled() ? "yes" : "no")
         }
+        // Enrolled at an address co/core no longer uses: log the transition
+        // (once, not every tick) and make sure the menu's alert row follows it.
+        // Both hosts are co/core's own here by definition — a Mac enrolled
+        // anywhere else never reaches this state — so they're safe to name.
+        let reenroll = state.secureModeNeedsReenroll
+        if reenroll != reenrollAlertShown {
+            reenrollAlertShown = reenroll
+            if reenroll {
+                NSLog(
+                    "cocore: secure-mode needs re-enrolling — enrolled at a former management address (%@); current is %@",
+                    state.enrollment?.serverHost ?? "?", state.managementPolicy.host ?? "?")
+            } else {
+                NSLog("cocore: secure-mode no longer needs re-enrolling")
+            }
+            rebuildMenu()
+        }
     }
 
     /// Half-open probe for the supervisor's restart circuit. When the agent is
@@ -904,6 +960,7 @@ final class MenuBarController {
         onUninstall: { [weak self] in self?.confirmUninstall() }
     )
     @objc private func openMainWindow() { mainWindow.show() }
+    @objc private func openSecureModeWizard() { secureModeWizard.show() }
 
     /// The guided (manual) Secure Mode hardening wizard — MDM enrollment +
     /// step-ca attestation chain, then a recommended-models pin. Additive and
@@ -1220,10 +1277,13 @@ final class MenuBarController {
     }
 
     /// Yellow "needs attention" condition: an update is available or required,
-    /// or the updater is reporting a failure the operator should see. Distinct
+    /// the updater is reporting a failure the operator should see, or Secure
+    /// Mode needs this Mac re-enrolled. Distinct
     /// from the red bad-standing pulse (console says we're nonresponsive) and
     /// the paused cut (owner stopped serving).
     private func needsAttention() -> Bool {
+        // Secure Mode can't renew until the owner re-enrolls this Mac.
+        if state.secureModeNeedsReenroll { return true }
         switch updater.status {
         case .available, .required, .failed:
             return true

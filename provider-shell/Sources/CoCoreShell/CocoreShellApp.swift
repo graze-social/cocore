@@ -138,6 +138,13 @@ final class AppState: ObservableObject {
     /// so a recent attestation stays trustworthy across a longer refresh gap.
     static let secureProofWindow: TimeInterval = 45 * 60
     @Published var attestationExpiresAt: Date?
+    /// co/core's device-management hosts, per the console's policy (mirrored
+    /// from the Updater, which fetches it). `.unknown` until one arrives.
+    @Published var managementPolicy: ManagementPolicy = .unknown
+    /// This Mac's MDM enrollment as last probed, or nil before the first probe.
+    /// Probed off the main thread (`refreshEnrollment`) and cached here so
+    /// views and the menu can read it without running `profiles` per render.
+    @Published var enrollment: EnrollmentStatus?
     @Published var creditsLast24h: Int = 0
     @Published var balanceCredits: Int?
     @Published var agentVersion: String?
@@ -220,9 +227,42 @@ final class AppState: ObservableObject {
         case securing(reason: String)          // desired, not attested — needs enrollment or first attest
         case reattesting(lastAttested: Date)   // was attested recently; MDA chain refreshing — still genuine hardware
         case on
+        /// Enrolled at an address co/core no longer uses, so the attestation
+        /// can't renew until the owner removes that profile and enrolls again.
+        /// `attested` says whether the current attestation is still standing
+        /// (nothing has lapsed yet) or has already gone.
+        case needsReenroll(attested: Bool)
     }
+
+    /// This Mac's management profile points at an address co/core no longer
+    /// uses (see `ManagementAddress.needsReenroll` for exactly when). False
+    /// whenever either side is unknown.
+    var needsReenroll: Bool {
+        ManagementAddress.needsReenroll(enrollment: enrollment, policy: managementPolicy)
+    }
+
+    /// `needsReenroll`, for a Mac that is in — or wants — Secure Mode. This is
+    /// the condition worth interrupting the owner for; a Mac whose owner turned
+    /// Secure Mode off only gets a quiet note. Reads cached state only, so the
+    /// menu can check it on every rebuild.
+    var secureModeNeedsReenroll: Bool {
+        needsReenroll && (trustLevel == .hardwareAttested || secureModeDesired)
+    }
+
+    /// Re-read this Mac's enrollment off the main thread and publish it if it
+    /// changed. Cheap enough to call on a timer and whenever the owner comes
+    /// back from System Settings.
+    func refreshEnrollment() async {
+        let latest = await Task.detached(priority: .utility) { EnrollmentProbe.status() }.value
+        if latest != enrollment { enrollment = latest }
+    }
+
     var secureModePhase: SecureModePhase {
-        if trustLevel == .hardwareAttested { return .on }
+        let attested = trustLevel == .hardwareAttested
+        // Ahead of everything else, because neither "On" (it will lapse) nor
+        // "re-attesting in the background" (it can't) is honest here.
+        if secureModeNeedsReenroll { return .needsReenroll(attested: attested) }
+        if attested { return .on }
         if secureModeDesired {
             // Enrolled + attested recently → this is the periodic MDA chain
             // refresh, not a loss of hardware trust. The Mac is still genuine
