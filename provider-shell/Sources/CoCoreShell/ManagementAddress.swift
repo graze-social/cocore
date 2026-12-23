@@ -82,6 +82,27 @@ enum ManagementAddress {
         return policy.formerHosts.contains { host(of: $0) == enrolledAt }
     }
 
+    /// What to do with a Mac that reads as needing re-enrollment.
+    enum ReenrollAdvice: Equatable {
+        /// Walk the owner through removing the old profile, then enroll.
+        case removeOldProfile
+        /// Don't ask for another removal — it wouldn't help. Say so and stop.
+        case stop
+    }
+
+    /// Guard against going round in circles. Removing the old profile and
+    /// enrolling again only helps if the new enrollment lands at the current
+    /// address. If we have just enrolled this Mac and it STILL reads as being
+    /// at a former address, another round would end the same way; and it will
+    /// keep ending that way for as long as the policy says what it said then.
+    static func reenrollAdvice(
+        justEnrolledHere: Bool, alreadyFailedUnder: ManagementPolicy?, policy: ManagementPolicy
+    ) -> ReenrollAdvice {
+        if justEnrolledHere { return .stop }
+        if let failed = alreadyFailedUnder, failed == policy { return .stop }
+        return .removeOldProfile
+    }
+
     /// Open System Settings at the pane that lists installed profiles. The app
     /// can only open it — removing a profile is the owner's click.
     static func openDeviceManagement() {

@@ -141,10 +141,17 @@ final class AppState: ObservableObject {
     /// co/core's device-management hosts, per the console's policy (mirrored
     /// from the Updater, which fetches it). `.unknown` until one arrives.
     @Published var managementPolicy: ManagementPolicy = .unknown
-    /// This Mac's MDM enrollment as last probed, or nil before the first probe.
-    /// Probed off the main thread (`refreshEnrollment`) and cached here so
-    /// views and the menu can read it without running `profiles` per render.
+    /// This Mac's MDM enrollment as last successfully read, or nil when it has
+    /// never been read. Read off the main thread (`refreshEnrollment`) and
+    /// cached here so views and the menu can use it without running `profiles`
+    /// per render. A read that gets no answer leaves this as it was — see
+    /// `noteEnrollment` — so nil means "unknown", never "not enrolled".
     @Published var enrollment: EnrollmentStatus?
+    /// True while the most recent read got no answer, i.e. `enrollment` is a
+    /// remembered value (or nil) rather than a fresh one.
+    @Published private(set) var enrollmentReadFailing = false
+    /// One read at a time: a second request while one is running is dropped.
+    private var enrollmentReadInFlight = false
     @Published var creditsLast24h: Int = 0
     @Published var balanceCredits: Int?
     @Published var agentVersion: String?
@@ -249,12 +256,41 @@ final class AppState: ObservableObject {
         needsReenroll && (trustLevel == .hardwareAttested || secureModeDesired)
     }
 
+    /// The latest read succeeded and said this Mac is NOT enrolled. Anything
+    /// that would send the owner to enroll must ask this, not `enrollment`
+    /// alone: an unknown or remembered answer is not grounds to install a
+    /// profile on a Mac that may already have one.
+    var knownNotEnrolled: Bool {
+        !enrollmentReadFailing && enrollment?.enrolled == false
+    }
+
     /// Re-read this Mac's enrollment off the main thread and publish it if it
     /// changed. Cheap enough to call on a timer and whenever the owner comes
-    /// back from System Settings.
+    /// back from System Settings. Never more than one read at a time, and each
+    /// read is itself bounded (`EnrollmentProbe.timeout`), so calls can't pile
+    /// up behind a `profiles` that isn't answering.
     func refreshEnrollment() async {
-        let latest = await Task.detached(priority: .utility) { EnrollmentProbe.status() }.value
-        if latest != enrollment { enrollment = latest }
+        guard !enrollmentReadInFlight else { return }
+        enrollmentReadInFlight = true
+        defer { enrollmentReadInFlight = false }
+        let reading = await Task.detached(priority: .utility) { EnrollmentProbe.read() }.value
+        noteEnrollment(reading)
+    }
+
+    /// Take in one reading. An answer replaces what we had; no answer keeps
+    /// the last known one (and is logged once, when it starts and when it
+    /// clears, not on every read).
+    func noteEnrollment(_ reading: EnrollmentReading) {
+        let failing = reading == .unknown
+        if failing != enrollmentReadFailing {
+            enrollmentReadFailing = failing
+            NSLog(
+                failing
+                    ? "cocore: couldn't read this Mac's MDM enrollment (profiles status failed or timed out) — keeping the last known answer"
+                    : "cocore: this Mac's MDM enrollment is readable again")
+        }
+        let next = reading.remembered(after: enrollment)
+        if next != enrollment { enrollment = next }
     }
 
     var secureModePhase: SecureModePhase {

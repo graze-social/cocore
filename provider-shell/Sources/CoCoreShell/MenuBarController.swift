@@ -170,7 +170,11 @@ final class MenuBarController {
                 // they're stuck — the same converge-and-surface discipline as
                 // the serve switch above.
                 await self?.reconcileConfidential()
-                await self?.state.refreshEnrollment()
+                // Re-read this Mac's enrollment on its own task, NOT awaited:
+                // nothing below may wait on `profiles`. The reconcile right
+                // after works from the last known answer; when a new one lands
+                // the `$enrollment` sink below picks it up.
+                if let self { Task { await self.state.refreshEnrollment() } }
                 self?.reconcileSecurePosture()
                 // Half-open probe for the restart circuit: if the agent is
                 // down but should be serving, ask the supervisor to start. The
@@ -212,12 +216,16 @@ final class MenuBarController {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] policy in
                 self?.state.managementPolicy = policy
+                self?.reconcileReenrollAlert()
                 self?.rebuildMenu()
             }.store(in: &bag)
         state.$enrollment
             .removeDuplicates()
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.rebuildMenu() }.store(in: &bag)
+            .sink { [weak self] _ in
+                self?.reconcileReenrollAlert()
+                self?.rebuildMenu()
+            }.store(in: &bag)
         Task { await state.refreshEnrollment() }
         // The fix happens in System Settings, so re-check the moment the owner
         // comes back to the app instead of waiting out the 30s timer.
@@ -855,14 +863,24 @@ final class MenuBarController {
             rebuildMenu()
         }
         if desired, state.trustLevel != .hardwareAttested {
+            // From the last known answer, not a fresh `profiles` run: this is
+            // only a log line, and this reconcile runs on the main actor ahead
+            // of the agent-liveness probe, which must never wait on a tool.
             NSLog(
                 "cocore: secure-mode desired but not attested (enrolled=%@) — surfacing Securing…",
-                EnrollmentProbe.isEnrolled() ? "yes" : "no")
+                state.enrollment.map { $0.enrolled ? "yes" : "no" } ?? "unknown")
         }
-        // Enrolled at an address co/core no longer uses: log the transition
-        // (once, not every tick) and make sure the menu's alert row follows it.
-        // Both hosts are co/core's own here by definition — a Mac enrolled
-        // anywhere else never reaches this state — so they're safe to name.
+        reconcileReenrollAlert()
+    }
+
+    /// Enrolled at an address co/core no longer uses: log the transition
+    /// (once, not every tick) and make sure the menu's alert row follows it.
+    /// Reads cached state only, so it is safe to call whenever either input
+    /// changes. Both hosts are co/core's own here by definition — a Mac
+    /// enrolled anywhere else never reaches this state — so they're safe to
+    /// name.
+    @MainActor
+    private func reconcileReenrollAlert() {
         let reenroll = state.secureModeNeedsReenroll
         if reenroll != reenrollAlertShown {
             reenrollAlertShown = reenroll

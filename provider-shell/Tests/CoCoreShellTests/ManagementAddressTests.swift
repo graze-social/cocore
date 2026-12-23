@@ -205,6 +205,47 @@ final class ManagementAddressTests: XCTestCase {
         XCTAssertFalse(decide(notEnrolledOutput))
     }
 
+    // MARK: not going round in circles
+
+    /// The ordinary case: walk the owner through removing the old profile.
+    func testReenrollAdviceIsNormallyToRemoveTheOldProfile() {
+        XCTAssertEqual(
+            ManagementAddress.reenrollAdvice(
+                justEnrolledHere: false, alreadyFailedUnder: nil,
+                policy: policy(host: current, former: [former])),
+            .removeOldProfile)
+    }
+
+    /// Just enrolled and STILL at a former address: another removal would end
+    /// the same way, so stop rather than send the owner round again.
+    func testReenrollAdviceStopsRightAfterEnrollingHere() {
+        XCTAssertEqual(
+            ManagementAddress.reenrollAdvice(
+                justEnrolledHere: true, alreadyFailedUnder: nil,
+                policy: policy(host: current, former: [former])),
+            .stop)
+    }
+
+    /// Having failed that way once, keep stopping for as long as the policy
+    /// says what it said then — reopening the wizard must not restart the loop.
+    func testReenrollAdviceKeepsStoppingWhileThePolicyIsUnchanged() {
+        let p = policy(host: current, former: [former])
+        XCTAssertEqual(
+            ManagementAddress.reenrollAdvice(justEnrolledHere: false, alreadyFailedUnder: p, policy: p),
+            .stop)
+    }
+
+    /// Once the policy changes, the earlier failure says nothing about the new
+    /// facts, so the owner can be walked through it again.
+    func testReenrollAdviceAllowsAnotherTryOnceThePolicyChanges() {
+        XCTAssertEqual(
+            ManagementAddress.reenrollAdvice(
+                justEnrolledHere: false,
+                alreadyFailedUnder: policy(host: current, former: [former]),
+                policy: policy(host: "mdm-2.example.test", former: [former, current])),
+            .removeOldProfile)
+    }
+
     // MARK: how it surfaces (AppState)
 
     /// AppState with the two inputs set. Every case below resolves from cached

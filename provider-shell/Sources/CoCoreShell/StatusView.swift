@@ -301,11 +301,13 @@ struct StatusRows: View {
         }
     }
 
-    /// Hardware-attested and wanting Secure Mode, but (per the last probe) no
-    /// longer enrolled: the attestation stands until it expires, then can't
-    /// renew. False until the first probe has run.
+    /// Hardware-attested and wanting Secure Mode, but no longer enrolled: the
+    /// attestation stands until it expires, then can't renew. Only on a fresh
+    /// "not enrolled" answer — false before the first read and whenever the
+    /// latest read got no answer, because this offers "Enroll again…", and an
+    /// enrolled Mac must never be walked into installing a second profile.
     private var attestedButNotEnrolled: Bool {
-        state.secureModeDesired && state.enrollment?.enrolled == false
+        state.secureModeDesired && state.knownNotEnrolled
     }
 
     /// A wrapping caption line (description / interstitial reason). Factored so

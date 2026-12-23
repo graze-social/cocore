@@ -135,21 +135,74 @@ struct EnrollmentStatus: Equatable {
     static let notEnrolled = EnrollmentStatus(enrolled: false, serverHost: nil)
 }
 
+/// One attempt to read this Mac's enrollment. Three outcomes, not two: the
+/// command can also fail to answer, and "no answer" must never be mistaken
+/// for "not enrolled" — that mistake is how an enrolled Mac gets offered a
+/// second enrollment profile.
+enum EnrollmentReading: Equatable {
+    /// `profiles status` ran and said whether this Mac is enrolled.
+    case known(EnrollmentStatus)
+    /// It could not be started, exited with an error, did not answer in time,
+    /// or printed nothing we recognise. Says NOTHING about enrollment.
+    case unknown
+
+    /// The answer, when there is one.
+    var status: EnrollmentStatus? {
+        if case .known(let status) = self { return status }
+        return nil
+    }
+
+    /// The old yes/no question, for the callers that have always asked it that
+    /// way: no answer reads as "no", exactly as a failed run always did.
+    var saysEnrolled: Bool {
+        status?.enrolled ?? false
+    }
+
+    /// What to remember after this reading, given what was remembered before:
+    /// a reading with no answer leaves the last known answer in place.
+    func remembered(after last: EnrollmentStatus?) -> EnrollmentStatus? {
+        status ?? last
+    }
+}
+
+/// How one bounded run of a command-line tool ended.
+enum CommandResult: Equatable {
+    case exited(status: Int32, output: String)
+    /// It could not be started at all.
+    case failedToStart
+    /// It was still running at the deadline, and was terminated.
+    case timedOut
+}
+
 /// Reads MDM enrollment state via `profiles status -type enrollment`. The
 /// app can only detect; the user must Allow + Touch-ID the install.
 enum EnrollmentProbe {
+    /// How long one `profiles status` may take. It normally answers in well
+    /// under a second; past this we stop waiting, end the child, and report
+    /// "no answer" rather than hold up whoever asked.
+    static let timeout: TimeInterval = 5
+
     /// True once this Mac reports an enrolled (MDM) configuration. We match
     /// the strings `profiles status` prints when an enrollment is present.
+    /// A run with no answer reads as false here, as it always has; callers
+    /// that must tell "not enrolled" from "couldn't tell" use `read()`.
     static func isEnrolled() -> Bool {
-        status().enrolled
+        read().saysEnrolled
     }
 
-    /// One run of `profiles status`, read for both facts: whether this Mac is
-    /// enrolled, and at which address. A failed run reads as not enrolled.
-    static func status() -> EnrollmentStatus {
-        let (status, out) = run("/usr/bin/profiles", ["status", "-type", "enrollment"])
-        guard status == 0 else { return .notEnrolled }
-        return parse(out)
+    /// One bounded run of `profiles status`, read for both facts: whether this
+    /// Mac is enrolled, and at which address.
+    static func read() -> EnrollmentReading {
+        reading(from: run("/usr/bin/profiles", ["status", "-type", "enrollment"], timeout: timeout))
+    }
+
+    /// What a finished run tells us (no I/O, so it's testable). Only a clean
+    /// exit whose output carries the "MDM enrollment:" line is an answer.
+    static func reading(from result: CommandResult) -> EnrollmentReading {
+        guard case .exited(let status, let output) = result, status == 0,
+            parseEnrolledLine(output) != nil
+        else { return .unknown }
+        return .known(parse(output))
     }
 
     /// Pure parse of the command's output (no I/O, so it's testable).
@@ -158,6 +211,12 @@ enum EnrollmentProbe {
     }
 
     static func parseEnrolled(_ output: String) -> Bool {
+        parseEnrolledLine(output) ?? false
+    }
+
+    /// What the "MDM enrollment:" line says, or nil when there is no such
+    /// line (so the output isn't an answer at all).
+    static func parseEnrolledLine(_ output: String) -> Bool? {
         // Parse the "MDM enrollment:" line specifically (case-insensitive).
         // The previous looser fallback (`contains("enrolled") && !contains("not
         // enrolled")`) matched the "Enrolled via DEP: No" line that `profiles
@@ -175,7 +234,7 @@ enum EnrollmentProbe {
                 return l.contains("yes")
             }
         }
-        return false
+        return nil
     }
 
     /// Host of the "MDM server:" line, e.g. `MDM server: https://<host>/mdm`.
@@ -192,20 +251,120 @@ enum EnrollmentProbe {
         return nil
     }
 
-    private static func run(_ tool: String, _ args: [String]) -> (Int32, String) {
+    /// Run `tool` and wait at most `timeout` seconds for it. Nothing here can
+    /// wait forever: the output is collected as it arrives rather than by a
+    /// read that blocks until the child exits, and a child still running at
+    /// the deadline is ended (politely, then firmly) and reported as
+    /// `.timedOut`. So a tool that hangs costs its caller `timeout` seconds
+    /// once — never a stuck thread, an open descriptor or a child left behind
+    /// per call.
+    static func run(_ tool: String, _ args: [String], timeout: TimeInterval) -> CommandResult {
+        // Our own pipe, so each end has exactly one owner to close it: the
+        // write end here, once the child has its copy; the read end in the
+        // read source's cancel handler, which runs once, after any read.
+        var ends: [Int32] = [-1, -1]
+        guard pipe(&ends) == 0 else { return .failedToStart }
+        let readEnd = ends[0]
+        // Keep both ends out of any OTHER process this app starts meanwhile
+        // (the child still gets its copy as stdout/stderr): a stray holder of
+        // the write end would hide end-of-output.
+        _ = fcntl(readEnd, F_SETFD, FD_CLOEXEC)
+        _ = fcntl(ends[1], F_SETFD, FD_CLOEXEC)
+        let writeEnd = FileHandle(fileDescriptor: ends[1], closeOnDealloc: true)
+
         let p = Process()
         p.executableURL = URL(fileURLWithPath: tool)
         p.arguments = args
-        let pipe = Pipe()
-        p.standardOutput = pipe
-        p.standardError = pipe
+        p.standardInput = FileHandle.nullDevice
+        p.standardOutput = writeEnd
+        p.standardError = writeEnd
+
+        let exited = DispatchSemaphore(value: 0)
+        p.terminationHandler = { _ in exited.signal() }
+
+        let output = OutputCollector()
+        // The caller is blocked on this (sometimes the main thread), so the
+        // reader must not be starved by background work: not a utility queue.
+        let source = DispatchSource.makeReadSource(
+            fileDescriptor: readEnd, queue: DispatchQueue.global(qos: .userInitiated))
+        source.setEventHandler { [weak source] in
+            var buffer = [UInt8](repeating: 0, count: 16 * 1024)
+            // (`Darwin.read`: plain `read` would mean this type's own `read()`.)
+            let count = Darwin.read(readEnd, &buffer, buffer.count)
+            if count > 0 {
+                output.append(Data(buffer[0..<count]))
+            } else if count == 0 || (errno != EINTR && errno != EAGAIN) {
+                // End of output (every writer has closed its end), or the
+                // read failed for good. Either way there is no more to come.
+                source?.cancel()
+            }
+        }
+        source.setCancelHandler {
+            close(readEnd)
+            output.finish()
+        }
+        source.resume()
+
         do {
             try p.run()
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            p.waitUntilExit()
-            return (p.terminationStatus, String(data: data, encoding: .utf8) ?? "")
         } catch {
-            return (-1, "")
+            try? writeEnd.close()
+            source.cancel()
+            return .failedToStart
+        }
+        // The child has its own copy of the write end now. Ours must go, or
+        // the read side would never see the end of the output.
+        try? writeEnd.close()
+
+        if exited.wait(timeout: .now() + timeout) == .timedOut {
+            p.terminate()
+            if exited.wait(timeout: .now() + 1) == .timedOut, p.isRunning {
+                // It ignored the polite request.
+                kill(p.processIdentifier, SIGKILL)
+                _ = exited.wait(timeout: .now() + 1)
+            }
+            source.cancel()
+            return .timedOut
+        }
+
+        // It has exited, so its output is complete; give the reader a moment
+        // to reach the end of it (bounded, like everything else here), then
+        // let go of the pipe whether or not it got there.
+        output.waitUntilFinished(timeout: 2)
+        source.cancel()
+        return .exited(status: p.terminationStatus, output: output.text)
+    }
+
+    /// Gathers a child's output from the read source's queue and hands it to
+    /// the thread that is waiting for the run.
+    private final class OutputCollector: @unchecked Sendable {
+        private let lock = NSLock()
+        private var data = Data()
+        private var finished = false
+        private let done = DispatchSemaphore(value: 0)
+
+        func append(_ chunk: Data) {
+            lock.lock()
+            data.append(chunk)
+            lock.unlock()
+        }
+
+        func finish() {
+            lock.lock()
+            let first = !finished
+            finished = true
+            lock.unlock()
+            if first { done.signal() }
+        }
+
+        func waitUntilFinished(timeout: TimeInterval) {
+            _ = done.wait(timeout: .now() + timeout)
+        }
+
+        var text: String {
+            lock.lock()
+            defer { lock.unlock() }
+            return String(data: data, encoding: .utf8) ?? ""
         }
     }
 }
@@ -360,11 +519,24 @@ struct SecureModeWizardView: View {
     /// enrolled at an address co/core no longer uses, so the old profile has to
     /// come off before it can enroll again. Reached only by an explicit
     /// `advance(to:)`, and left for `enroll` once the profile is gone.
+    /// `reenrollStuck` is where that road ends if it doesn't work: this wizard
+    /// enrolled the Mac and the new enrollment is STILL at a former address.
+    /// Asking for another removal would only go round again, so we say so and
+    /// stop.
     enum Step: Int {
-        case intro, updating, enroll, attesting, done, pending, removeProfile
+        case intro, updating, enroll, attesting, done, pending, removeProfile, reenrollStuck
     }
 
     @State private var step: Step = .intro
+    /// The last presentation (`WizardPresentation.shows`) this view has routed
+    /// for, so each time the window is shown is routed exactly once however
+    /// the two signals for it (appear, counter) happen to be ordered.
+    @State private var routedForShow = 0
+    /// The policy in force when this wizard last enrolled this Mac and the
+    /// fresh enrollment still read as being at a former address. While the
+    /// policy says the same thing, removing and enrolling again would repeat
+    /// that, so the wizard won't ask for it (see `handleNeedsReenroll`).
+    @State private var reenrollFailedUnder: ManagementPolicy?
     /// A friendly, non-fatal error from the current step's network call, if
     /// any. Shown inline with a Retry + Skip; never blocks the wizard.
     @State private var stepError: String?
@@ -423,21 +595,37 @@ struct SecureModeWizardView: View {
         }
         .frame(width: 540, height: 600)
         .brandStyled()
-        .onAppear { routeOnPresent() }
-        // The window is reused, so also re-route on every later open.
-        .onReceive(presentation.$shows.dropFirst()) { _ in routeOnPresent() }
+        // The window (and this view's state) is reused, so route on every
+        // open. Two signals can announce the same open — the view appearing,
+        // and the controller's counter — in either order; `routeIfNewlyShown`
+        // acts on the first and ignores the second, so `profiles` runs once.
+        .onAppear { routeIfNewlyShown(presentation.shows) }
+        // The value is passed in: @Published fires before the property is set.
+        .onReceive(presentation.$shows) { shows in routeIfNewlyShown(shows) }
         .onDisappear { pollTask?.cancel() }
+    }
+
+    private func routeIfNewlyShown(_ shows: Int) {
+        guard shows > routedForShow else { return }
+        routedForShow = shows
+        routeOnPresent()
     }
 
     /// Decide where the wizard should start, each time its window is shown.
     private func routeOnPresent() {
-        let enrollment = probeEnrollment()
+        guard let enrollment = probeEnrollment().status else {
+            // No answer. Move the owner nowhere on that: whatever is on screen
+            // stays, and if that is "remove the old profile", keep watching.
+            NSLog("cocore: Secure Mode wizard opened but this Mac's enrollment couldn't be read — leaving the current step")
+            if step == .removeProfile { watchForProfileRemoval() }
+            return
+        }
         if needsReenroll(enrollment) {
             // Whatever step an earlier visit left on screen (even "done"), the
             // honest place to be is "remove the old profile first". Restarting
             // is harmless: it just restarts the poll for the profile's removal.
             NSLog("cocore: Secure Mode wizard opened on a Mac enrolled at a former management address — remove-first")
-            beginRemoveProfileStep()
+            handleNeedsReenroll()
             return
         }
         if step == .removeProfile {
@@ -445,7 +633,11 @@ struct SecureModeWizardView: View {
             continueAfterProfileRemoved(enrollment)
             return
         }
-        if !enrollment.enrolled, [.attesting, .done, .pending].contains(step) {
+        if step == .reenrollStuck {
+            // No longer enrolled at a former address, so that message is out
+            // of date. Start from the top (and take the fast path if it fits).
+            advance(to: .intro)
+        } else if !enrollment.enrolled, [.attesting, .done, .pending].contains(step) {
             // A step left over from an earlier visit that only makes sense on
             // an enrolled Mac, and this one no longer is (the profile has been
             // removed since). Start over rather than strand the owner on a
@@ -459,11 +651,26 @@ struct SecureModeWizardView: View {
 
     /// Read this Mac's enrollment right now — the wizard acts on the live
     /// answer, not the cached one — and keep the shared copy in step so the
-    /// Status pane and menu agree with what the wizard just saw.
-    private func probeEnrollment() -> EnrollmentStatus {
-        let enrollment = EnrollmentProbe.status()
-        if state.enrollment != enrollment { state.enrollment = enrollment }
-        return enrollment
+    /// Status pane and menu agree with what the wizard just saw. A read with
+    /// no answer comes back as `.unknown` and leaves the shared copy alone.
+    private func probeEnrollment() -> EnrollmentReading {
+        let reading = EnrollmentProbe.read()
+        state.noteEnrollment(reading)
+        return reading
+    }
+
+    /// The same read, off the main thread, for the wizard's polls.
+    private func probeEnrollmentInBackground() async -> EnrollmentReading {
+        let reading = await Task.detached { EnrollmentProbe.read() }.value
+        if !Task.isCancelled { state.noteEnrollment(reading) }
+        return reading
+    }
+
+    /// The owner has committed to Secure Mode: record the durable intent so
+    /// the app keeps surfacing it until it's actually done.
+    private func recordSecureModeIntent() {
+        MenuBarController.setSecureModeDesired(true)
+        state.secureModeDesired = true
     }
 
     /// Enrolled, but at an address co/core no longer uses (never true for a
@@ -522,7 +729,8 @@ struct SecureModeWizardView: View {
     /// affordances. `pending` is terminal so the wizard isn't a stuck step, but
     /// it is NOT a success: it states plainly that Secure Mode isn't active yet
     /// and offers "Check again now". Only `.done` means actually attested.
-    private var isTerminal: Bool { step == .done || step == .pending }
+    /// `reenrollStuck` is terminal too: there is nothing further to do here.
+    private var isTerminal: Bool { step == .done || step == .pending || step == .reenrollStuck }
 
     private var footer: some View {
         HStack(spacing: 12) {
@@ -556,6 +764,7 @@ struct SecureModeWizardView: View {
         case .done: doneStep
         case .pending: pendingStep
         case .removeProfile: removeProfileStep
+        case .reenrollStuck: reenrollStuckStep
         }
     }
 
@@ -756,13 +965,44 @@ struct SecureModeWizardView: View {
             }
             .fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 10) {
-                Button("Open Device Management") { ManagementAddress.openDeviceManagement() }
-                    .buttonStyle(.borderedProminent).controlSize(.large)
+                Button("Open Device Management") {
+                    // This is the owner going ahead with re-enrolling — the
+                    // moment to record the intent, as "Fetch & open the
+                    // profile" does on the enroll step. Merely being shown
+                    // this step records nothing, so "Not now" leaves no trace.
+                    recordSecureModeIntent()
+                    ManagementAddress.openDeviceManagement()
+                }
+                .buttonStyle(.borderedProminent).controlSize(.large)
                 Button("Check again") { recheckProfileRemoved() }
             }
             Text("Remove only the co/core profile. Leave any other profiles on this Mac as they are.")
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    /// Shown when this wizard enrolled the Mac and the new enrollment is still
+    /// at an address co/core no longer uses. Plain words and a stop: sending
+    /// the owner back to "remove the old profile" would just go round again.
+    private var reenrollStuckStep: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label("Re-enrolling didn't take", systemImage: "exclamationmark.triangle")
+                .font(.title3).bold().foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+            Text(
+                "This Mac was just enrolled, but the new management profile still points at "
+                    + "an address co/core no longer uses. Removing it and enrolling again would "
+                    + "give the same result right now, so we've stopped here."
+            )
+            .fixedSize(horizontal: false, vertical: true)
+            Text(
+                "Nothing else on your Mac has changed, and there's nothing more for you to do "
+                    + "in this window. Please try again later. If it keeps happening, tell us "
+                    + "with “Send bug report…” so we can look into it."
+            )
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -816,10 +1056,22 @@ struct SecureModeWizardView: View {
         // One exception: enrolled at an address co/core no longer uses. That
         // enrollment can't attest any more, and macOS won't install a second
         // management profile over it — so the old one has to be removed first.
-        let enrollment = probeEnrollment()
+        guard let enrollment = probeEnrollment().status else {
+            // No answer, so we can't rule out an existing enrollment — and
+            // minting a profile over one is exactly the bug above. Nothing is
+            // lost by waiting: without a working `profiles status` neither
+            // this wizard nor the agent could see the new enrollment anyway.
+            NSLog("cocore: Secure Mode wizard — couldn't read this Mac's enrollment; not fetching a profile")
+            working = false
+            progress = nil
+            stepError =
+                "We couldn't check whether this Mac is already enrolled, so we haven't fetched a "
+                + "profile. Please try again in a moment."
+            return
+        }
         if needsReenroll(enrollment) {
             NSLog("cocore: Secure Mode wizard — enrolled at a former management address; old profile must be removed before re-enrolling")
-            beginRemoveProfileStep()
+            handleNeedsReenroll()
             return
         }
         if enrollment.enrolled {
@@ -900,11 +1152,16 @@ struct SecureModeWizardView: View {
         pollTask = Task {
             let deadline = Date().addingTimeInterval(300) // 5 min
             while !Task.isCancelled, Date() < deadline {
-                if probeEnrollment().enrolled {
+                let reading = await probeEnrollmentInBackground()
+                if Task.isCancelled { return }
+                if reading.status?.enrolled == true {
                     working = false
                     progress = nil
                     advance(to: .attesting)
-                    startAttestingStep()
+                    // This wizard just enrolled the Mac: if the new enrollment
+                    // still reads as being at a former address, say so and
+                    // stop instead of asking for another removal.
+                    startAttestingStep(justEnrolledHere: true)
                     return
                 }
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
@@ -920,14 +1177,38 @@ struct SecureModeWizardView: View {
 
     // MARK: off-sequence — remove the old profile, then enroll again
 
-    /// Show "remove the old profile" and watch for it to go.
-    private func beginRemoveProfileStep() {
-        // Re-enrolling is a commitment to Secure Mode, same as starting the
-        // enroll step: keep the durable intent so the app keeps surfacing this
-        // until it's actually done.
-        MenuBarController.setSecureModeDesired(true)
-        state.secureModeDesired = true
-        advance(to: .removeProfile)
+    /// This Mac reads as enrolled at a former address. Normally that means
+    /// "remove the old profile, then enroll again" — unless enrolling here has
+    /// already been shown not to fix it, in which case say so and stop.
+    ///
+    /// Showing the remove step records NO Secure Mode intent: an owner who
+    /// only opens the wizard and clicks "Not now" must be left as they were.
+    /// The intent is recorded when they go ahead ("Open Device Management"
+    /// here, "Fetch & open the profile" on the enroll step).
+    private func handleNeedsReenroll(justEnrolledHere: Bool = false) {
+        let advice = ManagementAddress.reenrollAdvice(
+            justEnrolledHere: justEnrolledHere,
+            alreadyFailedUnder: reenrollFailedUnder,
+            policy: state.managementPolicy)
+        switch advice {
+        case .stop:
+            if justEnrolledHere {
+                reenrollFailedUnder = state.managementPolicy
+                // Both hosts are co/core's own here by definition, so they're
+                // safe to name.
+                NSLog(
+                    "cocore: Secure Mode wizard — just enrolled, but the new enrollment is still at a former management address (%@; current is %@) — stopping rather than asking for another removal",
+                    state.enrollment?.serverHost ?? "?", state.managementPolicy.host ?? "?")
+            }
+            advance(to: .reenrollStuck)
+        case .removeOldProfile:
+            advance(to: .removeProfile)
+            watchForProfileRemoval()
+        }
+    }
+
+    /// Start (or restart) watching for the old profile to go.
+    private func watchForProfileRemoval() {
         working = true
         progress = "Waiting for the old profile to be removed…"
         pollForProfileRemoval()
@@ -935,9 +1216,15 @@ struct SecureModeWizardView: View {
 
     /// "Check again": look right now; if it's still there, keep watching.
     private func recheckProfileRemoved() {
-        let enrollment = probeEnrollment()
+        guard let enrollment = probeEnrollment().status else {
+            // No answer is not "it's gone": keep watching and say why nothing
+            // moved.
+            watchForProfileRemoval()
+            progress = "We couldn't check just now. Still watching for the old profile to be removed…"
+            return
+        }
         if needsReenroll(enrollment) {
-            beginRemoveProfileStep()
+            watchForProfileRemoval()
         } else {
             continueAfterProfileRemoved(enrollment)
         }
@@ -951,10 +1238,11 @@ struct SecureModeWizardView: View {
         pollTask = Task {
             let deadline = Date().addingTimeInterval(600)  // 10 min
             while !Task.isCancelled, Date() < deadline {
-                let enrollment = await Task.detached { EnrollmentProbe.status() }.value
+                let reading = await probeEnrollmentInBackground()
                 if Task.isCancelled { return }
-                if state.enrollment != enrollment { state.enrollment = enrollment }
-                if !needsReenroll(enrollment) {
+                // Only a real answer can say the profile is gone. A read with
+                // no answer says nothing, so keep watching.
+                if let enrollment = reading.status, !needsReenroll(enrollment) {
                     continueAfterProfileRemoved(enrollment)
                     return
                 }
@@ -987,14 +1275,18 @@ struct SecureModeWizardView: View {
 
     // MARK: step 4 — attesting
 
-    private func startAttestingStep() {
+    /// `justEnrolledHere` is true only for the call that follows this wizard
+    /// seeing the profile it fetched get installed.
+    private func startAttestingStep(justEnrolledHere: Bool = false) {
         // A Mac enrolled at an address co/core no longer uses can't attest:
         // the request would be queued for a Mac that never checks in there, and
         // we'd report "pending" indefinitely. Whichever way the owner got here
         // (fast path, Skip, "Check again now"), send them to remove the old
-        // profile instead.
-        if needsReenroll(probeEnrollment()) {
-            beginRemoveProfileStep()
+        // profile instead — except straight after enrolling here, where that
+        // would only go round again (see `handleNeedsReenroll`). A read with
+        // no answer changes nothing: attesting goes ahead as it always did.
+        if let enrollment = probeEnrollment().status, needsReenroll(enrollment) {
+            handleNeedsReenroll(justEnrolledHere: justEnrolledHere)
             return
         }
         stepError = nil
