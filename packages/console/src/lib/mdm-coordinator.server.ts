@@ -39,6 +39,11 @@
 //   COCORE_MDM_SERVER_URL      NanoMDM MDM ServerURL (the device check-in
 //                              URL embedded in the MDM payload).
 //   COCORE_MDM_CHECKIN_URL     MDM CheckInURL (defaults to ServerURL).
+//   COCORE_MDM_FORMER_HOSTS    Optional. Comma-separated hostnames the
+//                              ServerURL used before. Published (with the
+//                              current host) by /agent/policy so a Mac
+//                              still enrolled at one of them is told to
+//                              enroll again; see mdm-policy-hosts.ts.
 //   COCORE_MDM_TOPIC           APNs push topic (the MDM payload Topic,
 //                              com.apple.mgmt.External.<uuid>).
 //   COCORE_MDM_ROOT_CA_PEM     step-ca root cert (PEM) — trust anchor.

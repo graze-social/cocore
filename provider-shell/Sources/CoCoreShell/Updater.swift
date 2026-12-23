@@ -25,6 +25,11 @@ final class Updater: ObservableObject {
 
     @Published var status: Status = .upToDate
     @Published var notice: String?
+    /// What the same policy says about co/core's device management (current
+    /// host + former hosts). Rides along with the update check so the app can
+    /// tell an owner whose Mac is enrolled at an address no longer in use.
+    /// `.unknown` until a policy that carries the fields arrives.
+    @Published var managementPolicy: ManagementPolicy = .unknown
 
     private struct Policy: Decodable {
         let latest: String
@@ -53,6 +58,10 @@ final class Updater: ObservableObject {
         else { return }
 
         notice = policy.notice
+        // Read apart from `Policy` so these optional fields can never fail the
+        // update check; an older console simply yields `.unknown`.
+        let management = ManagementPolicy.decode(fromPolicy: data)
+        if management != managementPolicy { managementPolicy = management }
         let cur = Self.currentVersion
         let latest = policy.latest
         let below = !policy.minSupported.isEmpty

@@ -109,6 +109,11 @@ struct StatusRows: View {
                     Text("On · re-verifying").foregroundStyle(.green)
                 case .securing:
                     Text("Securing…").foregroundStyle(.orange)
+                case .needsReenroll(let attested):
+                    // Orange either way: it needs the owner. While the current
+                    // attestation still stands, say so — it IS still on.
+                    Text(attested ? "On — needs re-enrolling" : "Needs re-enrolling")
+                        .foregroundStyle(.orange)
                 case .off:
                     Text("Off — self-attested (software)").foregroundStyle(.secondary)
                 }
@@ -120,6 +125,27 @@ struct StatusRows: View {
                 }
                 secureCaption(
                     "This Mac is enrolled and attested as genuine Apple hardware (SIP verified). Experimental — a best-effort signal, not a guarantee.",
+                    .secondary)
+                if attestedButNotEnrolled {
+                    // The profile is gone but the attestation it earned hasn't
+                    // expired yet (e.g. part-way through re-enrolling). Without
+                    // this, "On" would offer no way back into enrollment.
+                    secureCaption(
+                        "This Mac isn't enrolled in co/core's device management right now, so this attestation can't be renewed when it expires. Enroll again to keep Secure Mode on.",
+                        .orange)
+                }
+            case .needsReenroll(let attested):
+                // The one state the owner can't see any other way: the Mac says
+                // "enrolled", so nothing else would ever prompt them.
+                secureCaption(
+                    "co/core's device-management address has changed, and this Mac is still enrolled at the old one. "
+                        + (attested
+                            ? "Its current attestation keeps working for now, but it can't be renewed — Secure Mode will turn off when it expires."
+                            : "Its attestation could not be renewed, so this Mac is back to self-attested."),
+                    .orange)
+                secureCaption(
+                    "To fix this, remove the old profile and enroll again — macOS doesn't let an app move or remove a management profile for you. "
+                        + ManagementAddress.removalSteps,
                     .secondary)
             case .reattesting(let lastAttested):
                 // Not a loss of hardware trust — the periodic MDA chain refresh.
@@ -135,6 +161,16 @@ struct StatusRows: View {
                 secureCaption(
                     "Attests this is genuine, untampered Apple hardware (SIP verified). Experimental; optional.",
                     .secondary)
+                if state.needsReenroll {
+                    // Secure Mode is off by the owner's choice, so this is a
+                    // note, not a call to action: the leftover profile points
+                    // at an address that is no longer in use.
+                    secureCaption(
+                        "A co/core management profile from an address that is no longer in use is still installed on this Mac. You can remove it: "
+                            + ManagementAddress.removalSteps
+                            + " Turning Secure Mode back on will ask you to remove it first.",
+                        .secondary)
+                }
             }
             if let exp = state.attestationExpiresAt {
                 LabeledContent("Attestation expires", value: exp.formatted(.dateTime))
@@ -146,6 +182,18 @@ struct StatusRows: View {
             if state.session != nil, !state.needsReauth {
                 switch state.secureModePhase {
                 case .on, .reattesting:
+                    if attestedButNotEnrolled, let enable = onEnableSecureMode {
+                        Button("Enroll again…", action: enable)
+                    }
+                    if let off = onTurnOffSecureMode {
+                        Button("Turn off Secure Mode", action: off)
+                    }
+                case .needsReenroll:
+                    // The wizard walks the whole way: remove the old profile,
+                    // then enroll again.
+                    if let enable = onEnableSecureMode {
+                        Button("Re-enroll this Mac…", action: enable)
+                    }
                     if let off = onTurnOffSecureMode {
                         Button("Turn off Secure Mode", action: off)
                     }
@@ -163,6 +211,11 @@ struct StatusRows: View {
                         Button("Enable Secure Mode…", action: enable)
                     }
                 }
+            }
+            // Opening System Settings needs no session, so offer it whenever
+            // there is an old co/core profile to remove.
+            if state.needsReenroll {
+                Button("Open Device Management") { ManagementAddress.openDeviceManagement() }
             }
 
             // ----- Confidential (sealed inference) -----
@@ -246,6 +299,15 @@ struct StatusRows: View {
                 LabeledContent("Agent", value: v)
             }
         }
+    }
+
+    /// Hardware-attested and wanting Secure Mode, but no longer enrolled: the
+    /// attestation stands until it expires, then can't renew. Only on a fresh
+    /// "not enrolled" answer — false before the first read and whenever the
+    /// latest read got no answer, because this offers "Enroll again…", and an
+    /// enrolled Mac must never be walked into installing a second profile.
+    private var attestedButNotEnrolled: Bool {
+        state.secureModeDesired && state.knownNotEnrolled
     }
 
     /// A wrapping caption line (description / interstitial reason). Factored so

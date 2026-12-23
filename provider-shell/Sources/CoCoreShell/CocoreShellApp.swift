@@ -138,6 +138,20 @@ final class AppState: ObservableObject {
     /// so a recent attestation stays trustworthy across a longer refresh gap.
     static let secureProofWindow: TimeInterval = 45 * 60
     @Published var attestationExpiresAt: Date?
+    /// co/core's device-management hosts, per the console's policy (mirrored
+    /// from the Updater, which fetches it). `.unknown` until one arrives.
+    @Published var managementPolicy: ManagementPolicy = .unknown
+    /// This Mac's MDM enrollment as last successfully read, or nil when it has
+    /// never been read. Read off the main thread (`refreshEnrollment`) and
+    /// cached here so views and the menu can use it without running `profiles`
+    /// per render. A read that gets no answer leaves this as it was — see
+    /// `noteEnrollment` — so nil means "unknown", never "not enrolled".
+    @Published var enrollment: EnrollmentStatus?
+    /// True while the most recent read got no answer, i.e. `enrollment` is a
+    /// remembered value (or nil) rather than a fresh one.
+    @Published private(set) var enrollmentReadFailing = false
+    /// One read at a time: a second request while one is running is dropped.
+    private var enrollmentReadInFlight = false
     @Published var creditsLast24h: Int = 0
     @Published var balanceCredits: Int?
     @Published var agentVersion: String?
@@ -220,9 +234,71 @@ final class AppState: ObservableObject {
         case securing(reason: String)          // desired, not attested — needs enrollment or first attest
         case reattesting(lastAttested: Date)   // was attested recently; MDA chain refreshing — still genuine hardware
         case on
+        /// Enrolled at an address co/core no longer uses, so the attestation
+        /// can't renew until the owner removes that profile and enrolls again.
+        /// `attested` says whether the current attestation is still standing
+        /// (nothing has lapsed yet) or has already gone.
+        case needsReenroll(attested: Bool)
     }
+
+    /// This Mac's management profile points at an address co/core no longer
+    /// uses (see `ManagementAddress.needsReenroll` for exactly when). False
+    /// whenever either side is unknown.
+    var needsReenroll: Bool {
+        ManagementAddress.needsReenroll(enrollment: enrollment, policy: managementPolicy)
+    }
+
+    /// `needsReenroll`, for a Mac that is in — or wants — Secure Mode. This is
+    /// the condition worth interrupting the owner for; a Mac whose owner turned
+    /// Secure Mode off only gets a quiet note. Reads cached state only, so the
+    /// menu can check it on every rebuild.
+    var secureModeNeedsReenroll: Bool {
+        needsReenroll && (trustLevel == .hardwareAttested || secureModeDesired)
+    }
+
+    /// The latest read succeeded and said this Mac is NOT enrolled. Anything
+    /// that would send the owner to enroll must ask this, not `enrollment`
+    /// alone: an unknown or remembered answer is not grounds to install a
+    /// profile on a Mac that may already have one.
+    var knownNotEnrolled: Bool {
+        !enrollmentReadFailing && enrollment?.enrolled == false
+    }
+
+    /// Re-read this Mac's enrollment off the main thread and publish it if it
+    /// changed. Cheap enough to call on a timer and whenever the owner comes
+    /// back from System Settings. Never more than one read at a time, and each
+    /// read is itself bounded (`EnrollmentProbe.timeout`), so calls can't pile
+    /// up behind a `profiles` that isn't answering.
+    func refreshEnrollment() async {
+        guard !enrollmentReadInFlight else { return }
+        enrollmentReadInFlight = true
+        defer { enrollmentReadInFlight = false }
+        let reading = await Task.detached(priority: .utility) { EnrollmentProbe.read() }.value
+        noteEnrollment(reading)
+    }
+
+    /// Take in one reading. An answer replaces what we had; no answer keeps
+    /// the last known one (and is logged once, when it starts and when it
+    /// clears, not on every read).
+    func noteEnrollment(_ reading: EnrollmentReading) {
+        let failing = reading == .unknown
+        if failing != enrollmentReadFailing {
+            enrollmentReadFailing = failing
+            NSLog(
+                failing
+                    ? "cocore: couldn't read this Mac's MDM enrollment (profiles status failed or timed out) — keeping the last known answer"
+                    : "cocore: this Mac's MDM enrollment is readable again")
+        }
+        let next = reading.remembered(after: enrollment)
+        if next != enrollment { enrollment = next }
+    }
+
     var secureModePhase: SecureModePhase {
-        if trustLevel == .hardwareAttested { return .on }
+        let attested = trustLevel == .hardwareAttested
+        // Ahead of everything else, because neither "On" (it will lapse) nor
+        // "re-attesting in the background" (it can't) is honest here.
+        if secureModeNeedsReenroll { return .needsReenroll(attested: attested) }
+        if attested { return .on }
         if secureModeDesired {
             // Enrolled + attested recently → this is the periodic MDA chain
             // refresh, not a loss of hardware trust. The Mac is still genuine
