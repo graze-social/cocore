@@ -17,7 +17,9 @@
 //                            issued with (also read by the coordinator).
 //   COCORE_MDM_FORMER_HOSTS  optional, comma-separated: hostnames this
 //                            deployment's management address used before.
-//                            Entries may be bare hostnames or full URLs.
+//                            Entries may be bare hostnames or full URLs, but
+//                            never with credentials: a list with an `@`
+//                            anywhere in it is ignored whole (see below).
 
 export interface MdmPolicyHosts {
   /** Host of the current management address, or null when it isn't set. */
@@ -53,13 +55,30 @@ export function mdmHostOf(value: string | null | undefined): string | null {
   return HOSTNAME.test(host) ? host : null;
 }
 
+/**
+ * The entries of the former-hosts setting, or none at all if the setting
+ * contains credentials.
+ *
+ * The list is split on commas before any entry is parsed, so a URL whose
+ * credentials contain a comma falls apart into pieces that each look like a
+ * hostname: `https://to,ken@old.example.test` would publish `to`. No rule
+ * applied to one piece at a time can catch that — the piece before the `@` is
+ * a perfectly clean hostname. Credentials have no place in this list, so if
+ * there is an `@` anywhere in it we publish none of it: the app then shows no
+ * re-enroll prompt, which is the safe way for a malformed setting to fail.
+ */
+function formerHostEntries(setting: string | undefined): string[] {
+  if (!setting || setting.includes("@")) return [];
+  return setting.split(",");
+}
+
 /** Resolve the policy's device-management hosts from settings. */
 export function mdmPolicyHosts(
   env: Record<string, string | undefined> = process.env,
 ): MdmPolicyHosts {
   const mdmHost = mdmHostOf(env["COCORE_MDM_SERVER_URL"]);
   const former = new Set<string>();
-  for (const entry of (env["COCORE_MDM_FORMER_HOSTS"] ?? "").split(",")) {
+  for (const entry of formerHostEntries(env["COCORE_MDM_FORMER_HOSTS"])) {
     const host = mdmHostOf(entry);
     // The current host is never "former", whatever the setting says: listing
     // it must not make the app ask anyone to leave the address in use.

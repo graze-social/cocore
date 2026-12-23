@@ -71,6 +71,33 @@ describe("mdmPolicyHosts", () => {
     ).toEqual(["old.example.test"]);
   });
 
+  it("publishes nothing from a former-host list that contains credentials", () => {
+    const formerHosts = (COCORE_MDM_FORMER_HOSTS: string) =>
+      mdmPolicyHosts({
+        COCORE_MDM_SERVER_URL: "https://mdm.example.test/mdm",
+        COCORE_MDM_FORMER_HOSTS,
+      }).mdmFormerHosts;
+
+    // A comma inside the credentials splits the entry in two, and the first
+    // piece ("https://to") would otherwise be published as the host "to".
+    expect(formerHosts("https://to,ken@old.example.test")).toEqual([]);
+    expect(formerHosts("https://user:pa,ss@old.example.test/mdm")).toEqual([]);
+    // Even well-formed credentials, and even alongside clean entries: the
+    // setting is malformed, so none of it is trusted.
+    expect(formerHosts("https://user:s3cret@old.example.test")).toEqual([]);
+    expect(formerHosts("old.example.test,https://to,ken@other.example.test")).toEqual([]);
+    expect(formerHosts("user@old.example.test")).toEqual([]);
+  });
+
+  it("still reports the current host when the former-host list is ignored", () => {
+    expect(
+      mdmPolicyHosts({
+        COCORE_MDM_SERVER_URL: "https://mdm.example.test/mdm",
+        COCORE_MDM_FORMER_HOSTS: "https://to,ken@old.example.test",
+      }),
+    ).toEqual({ mdmHost: "mdm.example.test", mdmFormerHosts: [] });
+  });
+
   it("never lists the current host as a former one", () => {
     expect(
       mdmPolicyHosts({
