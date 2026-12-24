@@ -163,6 +163,42 @@ CREATE TABLE IF NOT EXISTS mdm_attestation_expected (
   pubkey TEXT NOT NULL,
   requested_at TEXT NOT NULL
 );
+
+-- Devices enrolled in Secure Mode's device management, one row per NanoMDM
+-- device enrollment id (the device's UDID). Rows are created ONLY from
+-- NanoMDM's own webhook events (a check-in NanoMDM accepted), never from
+-- an agent's say-so, so a row means the device really checked in.
+--
+-- It exists so the device's identity certificate can be replaced before it
+-- expires (see mdm-identity-renewal.server.ts): an expired one makes NanoMDM
+-- refuse every check-in, after which nothing can be delivered to the device
+-- again. We keep when the device last authenticated (the start of its current
+-- certificate), when it last checked in, and the state of a replacement in
+-- flight. No key, token or raw check-in payload is stored.
+CREATE TABLE IF NOT EXISTS mdm_devices (
+  udid TEXT PRIMARY KEY COLLATE NOCASE,
+  -- The serial the DEVICE reported (Authenticate, or a DeviceInformation
+  -- answer). NULL until it has; the renewal profile is never built from a
+  -- serial anyone else supplied.
+  serial TEXT COLLATE NOCASE,
+  -- When the device last sent Authenticate, i.e. when it started using its
+  -- current identity certificate. NULL for a device first seen mid-life.
+  identity_issued_at TEXT,
+  -- The push topic and URLs the device enrolled against. macOS rejects a
+  -- replacement profile that changes any of them, so a device whose value
+  -- differs from the current configuration is left alone.
+  enrolled_binding TEXT,
+  last_checkin_at TEXT NOT NULL,
+  serial_query_attempts INTEGER NOT NULL DEFAULT 0,
+  serial_queried_at TEXT,
+  -- NULL (nothing in flight), 'queued', or 'error'.
+  renewal_status TEXT,
+  renewal_command_uuid TEXT,
+  renewal_requested_at TEXT,
+  renewal_pushed_at TEXT,
+  renewal_attempts INTEGER NOT NULL DEFAULT 0,
+  renewal_detail TEXT
+);
 `;
 
 // Indexes run after runMigrations() so they can reference columns
@@ -179,6 +215,8 @@ CREATE INDEX IF NOT EXISTS pending_disputes_status_idx
   ON pending_disputes(status);
 
 CREATE INDEX IF NOT EXISTS bug_reports_did_idx ON bug_reports(did);
+
+CREATE INDEX IF NOT EXISTS mdm_devices_serial_idx ON mdm_devices(serial);
 `;
 
 // ── Schema migrations ─────────────────────────────────────────────────

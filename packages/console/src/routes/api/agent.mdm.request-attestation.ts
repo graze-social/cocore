@@ -26,6 +26,7 @@ import {
   mdmJson,
   requestDeviceInformationAttestation,
 } from "@/lib/mdm-coordinator.server.ts";
+import { renewIdentityInBackground } from "@/lib/mdm-identity-renewal.server.ts";
 
 /** Accept a base64 raw 64-byte P-256 X‖Y public key (the value the agent
  *  publishes as attestation.publicKey). */
@@ -66,6 +67,10 @@ export const Route = createFileRoute("/api/agent/mdm/request-attestation")({
           body.udid,
           body.publicKey,
         );
+        // After the attestation command, so it sits ahead in the device's
+        // queue: a device that takes a replacement profile authenticates again
+        // and NanoMDM empties its queue at that point.
+        renewIdentityInBackground({ udid: body.udid });
         const status = result.status === "error" ? 502 : 200;
         return mdmJson(result, status);
       },

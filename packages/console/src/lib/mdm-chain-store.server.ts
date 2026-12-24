@@ -80,3 +80,14 @@ export function getExpectedAttestation(
     .get(serial) as { pubkey: string; requested_at: string } | undefined;
   return row ? { pubkey: row.pubkey, requestedAt: row.requested_at } : null;
 }
+
+/** End the "already asked for this key" window for a serial without forgetting
+ *  the key. Called when the device has just authenticated: NanoMDM empties a
+ *  device's command queue at that point, so the attestation command we queued
+ *  is gone and the next request must queue a new one instead of only pushing.
+ *  The expected key stays, so a stale capture is still discarded. */
+export function expireExpectedAttestationRequest(serial: string): void {
+  consoleDb()
+    .prepare(`UPDATE mdm_attestation_expected SET requested_at = ? WHERE serial = ?`)
+    .run(new Date(0).toISOString(), serial);
+}

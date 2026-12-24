@@ -121,7 +121,9 @@ struct StatusRows: View {
             switch state.secureModePhase {
             case .on:
                 if let last = state.hardwareAttestedLastAt {
-                    secureCaption("Attested \(AppState.agoText(last)). Renews automatically.", .secondary)
+                    // No promise about renewal here: the app can't see whether
+                    // this Mac's device management is still able to renew it.
+                    secureCaption("Attested \(AppState.agoText(last)).", .secondary)
                 }
                 secureCaption(
                     "This Mac is enrolled and attested as genuine Apple hardware (SIP verified). Experimental — a best-effort signal, not a guarantee.",
