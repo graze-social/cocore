@@ -15,7 +15,9 @@
 // State stays in-memory: ProviderRegistry tracks who's connected
 // and live; SessionManager tracks who's awaiting an SSE relay.
 // Both are lost on restart — providers reconnect automatically;
-// in-flight requesters retry.
+// in-flight requesters retry. On a stop signal the advisor hands the
+// fleet over rather than holding it until the process is killed (see
+// shutdown.ts).
 
 import { randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage } from "node:http";
@@ -39,6 +41,7 @@ import { LatencyWindow } from "./latency-window.ts";
 import { ackMs, onlineProviders, ttftMs } from "./metrics.ts";
 import { ProviderRegistry, resumeExpiredHandler } from "./registry.ts";
 import { SessionManager } from "./sessions.ts";
+import { GracefulShutdown } from "./shutdown.ts";
 
 const SERVICE = { serviceName: "cocore-advisor" };
 
@@ -96,6 +99,21 @@ const CONFIG = Effect.runSync(
     ),
     reprobeTimeoutMs: Config.integer("COCORE_ADVISOR_REPROBE_TIMEOUT_MS").pipe(
       Config.withDefault(1500),
+    ),
+    // --- Graceful stop (SIGTERM / SIGINT) ---
+    // The advisor refuses new provider connections the moment the signal
+    // arrives, then after this delay closes every idle one cleanly so the
+    // fleet rejoins on the replacement instance. The delay covers the few
+    // seconds in which requests can still be routed to an instance that has
+    // already been told to stop. 0 closes idle connections at once.
+    shutdownDrainDelayMs: Config.integer("COCORE_ADVISOR_SHUTDOWN_DRAIN_DELAY_MS").pipe(
+      Config.withDefault(3_000),
+    ),
+    // Hard bound on the whole stop, measured from the signal: the process
+    // exits by then even if a machine is still mid-job. Keep it under the
+    // platform's stop allowance (signal → forced kill).
+    shutdownTimeoutMs: Config.integer("COCORE_ADVISOR_SHUTDOWN_TIMEOUT_MS").pipe(
+      Config.withDefault(25_000),
     ),
     ttftWindowSamples: Config.integer("COCORE_ADVISOR_TTFT_SAMPLES").pipe(Config.withDefault(100)),
     // Disk-backed latency cache. `COCORE_ADVISOR_DATA_DIR` wins; otherwise we
@@ -234,6 +252,19 @@ const REPROBE_INTERVAL_MS = CONFIG.reprobeIntervalMs;
  *  preflight: a healthy serve loop answers in a few ms; this only needs to
  *  clear network RTT. */
 const REPROBE_TIMEOUT_MS = CONFIG.reprobeTimeoutMs;
+/** After a stop signal, how long the advisor keeps its idle provider
+ *  connections before closing them cleanly. Requests can still reach an
+ *  instance for a few seconds after it has been told to stop; closing at once
+ *  would send providers straight back here (to be refused) instead of on to
+ *  the replacement. New connections and registrations are refused from the
+ *  signal itself, not from this delay. */
+const SHUTDOWN_DRAIN_DELAY_MS = CONFIG.shutdownDrainDelayMs;
+/** After a stop signal, the latest the process exits — it leaves earlier, as
+ *  soon as no provider connection remains. A machine mid-job keeps its socket
+ *  until the job ends or this bound, whichever comes first. Must stay under
+ *  the platform's stop allowance, or the process is killed before it gets
+ *  here. */
+const SHUTDOWN_TIMEOUT_MS = CONFIG.shutdownTimeoutMs;
 /** How many recent jobs the time-to-first-token window keeps. Matches the
  *  "last 100 jobs" the console headline advertises. */
 const TTFT_WINDOW_SAMPLES = CONFIG.ttftWindowSamples;
@@ -350,6 +381,27 @@ async function main(): Promise<void> {
   const ttftLatencyPath = DATA_DIR ? join(DATA_DIR, "ttft-latency.json") : null;
   if (ackLatencyPath) await hydrateLatencyWindow(ack, ackLatencyPath);
   if (ttftLatencyPath) await hydrateLatencyWindow(ttft, ttftLatencyPath);
+  // Write both windows back to disk. Undefined without a data dir. Used by the
+  // periodic flusher below and by the graceful stop.
+  const flushLatency = DATA_DIR
+    ? async (): Promise<void> => {
+        const now = new Date().toISOString();
+        await Promise.allSettled([
+          ackLatencyPath ? persistLatencyWindow(ack, ackLatencyPath, now) : Promise.resolve(),
+          ttftLatencyPath ? persistLatencyWindow(ttft, ttftLatencyPath, now) : Promise.resolve(),
+        ]);
+      }
+    : undefined;
+
+  // Graceful stop. Inert until SIGTERM / SIGINT (registered at the bottom of
+  // main). With or without a data dir: handing the fleet over is what matters
+  // on a deploy; the latency flush is an extra when there is somewhere to put it.
+  const shutdown = new GracefulShutdown({
+    drainDelayMs: SHUTDOWN_DRAIN_DELAY_MS,
+    timeoutMs: SHUTDOWN_TIMEOUT_MS,
+    exit: (code) => process.exit(code),
+    ...(flushLatency ? { flush: flushLatency } : {}),
+  });
   const sessions = new SessionManager({
     idleTimeoutMs: SESSION_IDLE_TIMEOUT_MS,
     firstChunkTimeoutMs: SESSION_FIRST_CHUNK_TIMEOUT_MS,
@@ -641,6 +693,15 @@ async function main(): Promise<void> {
   };
 
   wss.on("connection", (socket, req) => {
+    // A stopping instance takes no new provider connections: close the fresh
+    // socket with a retryable code so the provider tries again shortly and
+    // reaches the replacement instead of landing back here.
+    if (shutdown.refuse(socket)) {
+      console.error(
+        `[ws] advisor stopping — refusing new connection peer=${req.socket.remoteAddress ?? "?"}`,
+      );
+      return;
+    }
     const ip = perIpEnabled ? clientIpOf(req) : (req.socket.remoteAddress ?? "?");
     const ipCount = perIp.get(ip) ?? 0;
     const overIp = perIpEnabled && ipCount >= WS_MAX_CONNECTIONS_PER_IP;
@@ -657,6 +718,8 @@ async function main(): Promise<void> {
     }
     openConnections += 1;
     if (perIpEnabled) perIp.set(ip, ipCount + 1);
+    // The stop is complete once every accepted provider socket has closed.
+    shutdown.track(socket);
     socket.once("close", () => {
       openConnections -= 1;
       if (perIpEnabled) {
@@ -679,6 +742,7 @@ async function main(): Promise<void> {
           keepaliveMaxMissed: WS_KEEPALIVE_MAX_MISSED,
           maxConnectionMs: WS_MAX_CONNECTION_MS,
           maxConnectionDrainMs: WS_MAX_CONNECTION_DRAIN_MS,
+          shutdown,
           apns: apnsConfig,
           // C1: DID-bound registration. advisorDid unset → auth off.
           ...(ADVISOR_DID ? { advisorDid: ADVISOR_DID } : {}),
@@ -737,30 +801,30 @@ async function main(): Promise<void> {
   reprober.unref();
 
   // --- Latency cache: flush the rolling windows to disk --------
-  // Periodic + on graceful shutdown, so the public latency headline survives
-  // a redeploy. Only active when a data dir is configured (prod volume).
-  if (DATA_DIR) {
-    const flushLatency = async (): Promise<void> => {
-      const now = new Date().toISOString();
-      await Promise.allSettled([
-        ackLatencyPath ? persistLatencyWindow(ack, ackLatencyPath, now) : Promise.resolve(),
-        ttftLatencyPath ? persistLatencyWindow(ttft, ttftLatencyPath, now) : Promise.resolve(),
-      ]);
-    };
+  // Periodic + on graceful stop (when the signal arrives and again right
+  // before exit — see `shutdown` above), so the public latency headline
+  // survives a redeploy. Only active when a data dir is configured.
+  if (flushLatency) {
     const latencyFlusher = setInterval(() => void flushLatency(), LATENCY_PERSIST_INTERVAL_MS);
     latencyFlusher.unref();
-    // Railway sends SIGTERM on redeploy; flush the freshest samples first.
-    for (const sig of ["SIGTERM", "SIGINT"] as const) {
-      process.once(sig, () => {
-        void flushLatency().finally(() => process.exit(0));
-      });
-    }
     console.error(
       `[advisor] latency cache ON dir=${DATA_DIR} flush-interval=${LATENCY_PERSIST_INTERVAL_MS}ms`,
     );
   } else {
     console.error("[advisor] latency cache OFF (no COCORE_ADVISOR_DATA_DIR / volume) — in-memory");
   }
+
+  // --- Graceful stop --------------------------------------------
+  // The platform signals the outgoing instance on a deploy (SIGTERM); SIGINT
+  // is Ctrl-C in a terminal. Registered whether or not a data dir is
+  // configured — the handover of the fleet does not depend on one. `once`,
+  // so a repeat of the same signal falls through to the default disposition.
+  for (const sig of ["SIGTERM", "SIGINT"] as const) {
+    process.once(sig, () => shutdown.begin(sig));
+  }
+  console.error(
+    `[advisor] graceful stop ON drain-delay=${SHUTDOWN_DRAIN_DELAY_MS}ms timeout=${SHUTDOWN_TIMEOUT_MS}ms`,
+  );
 
   await new Promise<void>((r) => http.listen(PORT, r));
   // Log the port the OS actually bound (PORT=0 asks for an ephemeral one —
