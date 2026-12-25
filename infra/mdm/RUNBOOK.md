@@ -515,21 +515,42 @@ Treat the first run as the test, on a Mac you can re-enroll by hand:
 6. Remove `COCORE_MDM_IDENTITY_RENEW_ONLY`.
 
 If step 3 shows `queued` and then `identity renewal acknowledged` but never
-`device authenticated`, and that Mac's check-ins stop, the Mac installed the
-profile without re-authenticating: turn renewal off and re-enroll that Mac by
-hand.
+`device authenticated`, the Mac took the profile without authenticating again.
+If its check-ins have stopped, turn renewal off and re-enroll that Mac by
+hand. If it goes on checking in, it kept its old certificate: the console does
+not count that as a renewal (see below), and renewal is not doing its job on
+that Mac.
 
 ### When it does not go through
 
-`renewal_status` and `renewal_detail` in `mdm_devices` hold the last outcome.
+`renewal_status`, `renewal_status_at` and `renewal_detail` in `mdm_devices`
+hold the last outcome. A renewal is over only when the device sends
+`Authenticate`, which clears all three.
 
 - **The device refused the profile** (`[mdm] identity renewal refused by the
-device: …`, with the device's own error text). macOS keeps the old
-  configuration when a replacement fails. The console tries again a day later,
-  three times in all, then leaves the device alone until it next authenticates.
+device: …`, with the device's own error text; status `error`). macOS keeps the
+  old configuration when a replacement fails. The console tries again a day
+  after each refusal. After three it drops to one try a week, and only for a
+  device that has checked in since. It does not stop: a device left alone is
+  certain to be locked out when its certificate expires.
+- **Acknowledged, but no `Authenticate` followed** (status `acknowledged`, with
+  `renewal_status_at` more than a few minutes old). The acknowledgement alone
+  is not taken as a new certificate, so the certificate's recorded age does not
+  change. After 15 minutes it counts as a failed try and is retried on the same
+  schedule as a refusal, with `[mdm] identity renewal acknowledged earlier but
+the device never authenticated …` in the log.
+- **The command could not be queued** (`[mdm] identity renewal could not be
+queued: …`; NanoMDM unreachable or refusing). Tried again a day later, as
+  often as it takes. This does not count against the device.
 - **Queued but never collected.** The command waits in NanoMDM's queue; the
   console pushes again at most every six hours when it hears about the device,
-  and queues a fresh command after a week.
+  and queues a fresh command after a week, three in all.
+- **An owner enrolled again while a replacement was in flight, and the
+  check-out was lost.** The `Authenticate` is read as that replacement landing,
+  so the row keeps the address it had. If the configured address changed in
+  between, the device is skipped until it next enrolls. Its row shows an
+  `enrolled_binding` different from the current one although it has just
+  authenticated. This errs toward sending nothing.
 - **The certificate already expired.** Nothing here can reach that Mac. Its
   owner has to remove the profile and enroll again.
 

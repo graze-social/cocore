@@ -129,8 +129,11 @@ test("migration: an mdm_devices table from before binding_confirmed gains it, un
   legacy.close();
 
   const db = consoleDb();
-  const row = db.prepare(`SELECT binding_confirmed FROM mdm_devices`).get() as {
+  const row = db.prepare(`SELECT binding_confirmed, renewal_status_at FROM mdm_devices`).get() as {
     binding_confirmed: number;
+    renewal_status_at: string | null;
   };
   assert.equal(row.binding_confirmed, 0);
+  // Added later still: when the renewal state last changed.
+  assert.equal(row.renewal_status_at, null);
 });

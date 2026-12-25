@@ -197,8 +197,11 @@ CREATE TABLE IF NOT EXISTS mdm_devices (
   last_checkin_at TEXT NOT NULL,
   serial_query_attempts INTEGER NOT NULL DEFAULT 0,
   serial_queried_at TEXT,
-  -- NULL (nothing in flight), 'queued', or 'error'.
+  -- NULL (nothing in flight), 'queued', 'acknowledged' (the device took the
+  -- command but has not authenticated with a new certificate yet), or 'error'.
   renewal_status TEXT,
+  -- When renewal_status last changed.
+  renewal_status_at TEXT,
   renewal_command_uuid TEXT,
   renewal_requested_at TEXT,
   renewal_pushed_at TEXT,
@@ -267,7 +270,10 @@ const REQUIRED_COLUMNS: TableSpec[] = [
   },
   {
     table: "mdm_devices",
-    columns: [{ name: "binding_confirmed", defSql: "INTEGER NOT NULL DEFAULT 0" }],
+    columns: [
+      { name: "binding_confirmed", defSql: "INTEGER NOT NULL DEFAULT 0" },
+      { name: "renewal_status_at", defSql: "TEXT" },
+    ],
   },
 ];
 

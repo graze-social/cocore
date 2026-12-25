@@ -352,6 +352,21 @@ describe("parseNanomdmDeviceEvent", () => {
     expect(event?.errorDetail).toBe("MCInstallationErrorDomain 4001: The profile was rejected");
   });
 
+  it("keeps that description on one line, with no control characters", () => {
+    // It is the device's text and it ends up in our log: a line break in it
+    // must not be able to start a line of its own there.
+    const event = parseNanomdmDeviceEvent(
+      connectEvent({
+        status: "Error",
+        commandUuid: "CMD-1",
+        error: "rejected\r\n[mdm] device authenticated: serial=X\u0007\u2028 (confirmed)",
+      }),
+    );
+    expect(event?.errorDetail).toBe(
+      "MCInstallationErrorDomain 4001: rejected [mdm] device authenticated: serial=X (confirmed)",
+    );
+  });
+
   it("falls back to the plist when the event omits command_uuid and status", () => {
     const event = connectEvent({ status: "Acknowledged", commandUuid: "CMD-2" }) as {
       acknowledge_event: Record<string, unknown>;
@@ -536,6 +551,7 @@ describe("decideIdentityRenewal", () => {
     serialQueryAttempts: 0,
     serialQueriedAt: null,
     renewalStatus: null,
+    renewalStatusAt: null,
     renewalCommandUuid: null,
     renewalRequestedAt: null,
     renewalPushedAt: null,
@@ -642,15 +658,50 @@ describe("decideIdentityRenewal", () => {
     expect(decide({ ...queued, renewalAttempts: 3 }, 58 * DAY).action).toBe("push");
   });
 
-  it("retries a refused renewal a day later, and gives up after three", () => {
+  it("retries a refused renewal a day after the refusal, not after the request", () => {
     const refused = device({
       renewalStatus: "error",
       renewalRequestedAt: at(50 * DAY).toISOString(),
+      // The device answered two days after the command was queued.
+      renewalStatusAt: at(52 * DAY).toISOString(),
       renewalAttempts: 1,
     });
-    expect(decide(refused, 50 * DAY + 23 * HOUR).action).toBe("none");
-    expect(decide(refused, 51 * DAY).action).toBe("renew");
-    expect(decide({ ...refused, renewalAttempts: 3 }, 80 * DAY).action).toBe("none");
+    expect(decide(refused, 52 * DAY + 23 * HOUR).action).toBe("none");
+    expect(decide(refused, 53 * DAY).action).toBe("renew");
+  });
+
+  it("slows to weekly after three failures, for a device still checking in", () => {
+    const failedAt = at(52 * DAY).toISOString();
+    const spent = device({
+      renewalStatus: "error",
+      renewalRequestedAt: failedAt,
+      renewalStatusAt: failedAt,
+      renewalAttempts: 3,
+      lastCheckinAt: at(58 * DAY).toISOString(),
+    });
+    expect(decide(spent, 53 * DAY).action).toBe("none");
+    expect(decide(spent, 59 * DAY - HOUR).action).toBe("none");
+    expect(decide(spent, 59 * DAY)).toEqual({ action: "renew", serial: SERIAL });
+    // Not heard from since the failure: nothing more is queued for it.
+    expect(decide({ ...spent, lastCheckinAt: failedAt }, 90 * DAY).action).toBe("none");
+  });
+
+  it("waits for the Authenticate after an acknowledgement, then counts it as a failure", () => {
+    const acked = device({
+      renewalStatus: "acknowledged",
+      renewalRequestedAt: at(50 * DAY).toISOString(),
+      renewalStatusAt: at(50 * DAY + HOUR).toISOString(),
+      renewalAttempts: 1,
+    });
+    expect(decide(acked, 50 * DAY + HOUR + 60_000)).toEqual({
+      action: "none",
+      reason: "acknowledged; waiting for the device to authenticate",
+    });
+    expect(decide(acked, 50 * DAY + 2 * HOUR)).toEqual({
+      action: "none",
+      reason: "renewal acknowledged without a new certificate; retrying later",
+    });
+    expect(decide(acked, 51 * DAY + HOUR)).toEqual({ action: "renew", serial: SERIAL });
   });
 });
 
@@ -775,7 +826,7 @@ describe("renewing a device's identity certificate", () => {
     );
   });
 
-  it("is also done when the device acknowledges the command", async () => {
+  it("is not done on the acknowledgement alone: it waits for the Authenticate", async () => {
     enroll();
     await renewDeviceIdentityIfDue(UDID, at(46 * DAY));
     const commandUuid = getMdmDevice(UDID)!.renewalCommandUuid!;
@@ -786,9 +837,47 @@ describe("renewing a device's identity certificate", () => {
       ackedAt,
     );
     expect(getMdmDevice(UDID)).toMatchObject({
-      identityIssuedAt: ackedAt.toISOString(),
+      // Still the old certificate's start, as far as anything has shown.
+      identityIssuedAt: T0.toISOString(),
+      renewalStatus: "acknowledged",
+      renewalStatusAt: ackedAt.toISOString(),
+      renewalAttempts: 1,
+    });
+    // Nothing more is sent while the Authenticate may still be on its way.
+    expect(await renewDeviceIdentityIfDue(UDID, at(46 * DAY + 5 * 60_000))).toMatchObject({
+      action: "none",
+    });
+    expect(enqueues()).toHaveLength(1);
+
+    const renewedAt = at(46 * DAY + 6 * 60_000);
+    recordMdmDeviceEvent(parsed(authenticateEvent()), renewedAt);
+    expect(getMdmDevice(UDID)).toMatchObject({
+      identityIssuedAt: renewedAt.toISOString(),
       renewalStatus: null,
       renewalAttempts: 0,
+    });
+  });
+
+  it("sends the replacement again when no Authenticate follows the acknowledgement", async () => {
+    enroll();
+    await renewDeviceIdentityIfDue(UDID, at(46 * DAY));
+    const commandUuid = getMdmDevice(UDID)!.renewalCommandUuid!;
+    recordMdmDeviceEvent(
+      parsed(connectEvent({ status: "Acknowledged", commandUuid })),
+      at(46 * DAY + 60_000),
+    );
+    // The device goes on checking in with the certificate it had.
+    recordMdmDeviceEvent(parsed(connectEvent()), at(46 * DAY + 12 * HOUR));
+    expect((await renewDeviceIdentityIfDue(UDID, at(46 * DAY + 12 * HOUR))).action).toBe("none");
+
+    expect((await renewDeviceIdentityIfDue(UDID, at(47 * DAY + 2 * 60_000))).action).toBe(
+      "renewal-queued",
+    );
+    expect(enqueues()).toHaveLength(2);
+    expect(getMdmDevice(UDID)).toMatchObject({
+      identityIssuedAt: T0.toISOString(),
+      renewalStatus: "queued",
+      renewalAttempts: 2,
     });
   });
 
@@ -805,7 +894,7 @@ describe("renewing a device's identity certificate", () => {
     });
   });
 
-  it("backs off when the device refuses, and stops after three refusals", async () => {
+  it("backs off when the device refuses, and slows to weekly after three refusals", async () => {
     enroll();
     let now = 46 * DAY;
     for (let attempt = 1; attempt <= 3; attempt++) {
@@ -826,12 +915,19 @@ describe("renewing a device's identity certificate", () => {
         renewalDetail:
           "MCInstallationErrorDomain 4001: The new profile does not match the installed one",
       });
-      // Not again the same day.
+      // Not again within a day of the refusal.
       expect((await renewDeviceIdentityIfDue(UDID, at(now + 12 * HOUR))).action).toBe("none");
-      now += DAY;
+      now += DAY + HOUR;
     }
+    // Out of daily tries, and not heard from since: nothing more is queued.
     expect((await renewDeviceIdentityIfDue(UDID, at(now + 30 * DAY))).action).toBe("none");
     expect(enqueues()).toHaveLength(3);
+    // It checks in again, so it is still there to be renewed: one more try.
+    recordMdmDeviceEvent(parsed(connectEvent()), at(now + 30 * DAY));
+    expect((await renewDeviceIdentityIfDue(UDID, at(now + 30 * DAY))).action).toBe(
+      "renewal-queued",
+    );
+    expect(enqueues()).toHaveLength(4);
 
     // A fresh enrollment clears the slate.
     recordMdmDeviceEvent(parsed(authenticateEvent()), at(now + 31 * DAY));
@@ -851,6 +947,36 @@ describe("renewing a device's identity certificate", () => {
       renewalStatus: "error",
       renewalDetail: "NanoMDM enqueue failed (500): boom",
     });
+  });
+
+  it("does not spend a device's tries on commands that never reached its queue", async () => {
+    enroll();
+    enqueueAnswer = { ok: false, status: 500, text: "boom" };
+    let now = 46 * DAY;
+    for (let outageDay = 0; outageDay < 5; outageDay++) {
+      expect((await renewDeviceIdentityIfDue(UDID, at(now))).action).toBe("renewal-failed");
+      // One try a day while it lasts.
+      expect((await renewDeviceIdentityIfDue(UDID, at(now + 23 * HOUR))).action).toBe("none");
+      now += DAY;
+    }
+    expect(getMdmDevice(UDID)?.renewalAttempts).toBe(0);
+
+    // NanoMDM is back: the device is renewed as if nothing had happened.
+    enqueueAnswer = { ok: true, status: 200, text: "" };
+    expect((await renewDeviceIdentityIfDue(UDID, at(now))).action).toBe("renewal-queued");
+    expect(getMdmDevice(UDID)).toMatchObject({ renewalStatus: "queued", renewalAttempts: 1 });
+  });
+
+  it("does not spend the serial-query tries on a query that could not be queued", async () => {
+    recordMdmDeviceEvent(parsed(connectEvent()), T0);
+    enqueueAnswer = { ok: false, status: 500, text: "boom" };
+    for (let outageDay = 0; outageDay < 4; outageDay++) {
+      expect((await renewDeviceIdentityIfDue(UDID, at(outageDay * DAY))).action).toBe("none");
+    }
+    expect(getMdmDevice(UDID)?.serialQueryAttempts).toBe(0);
+
+    enqueueAnswer = { ok: true, status: 200, text: "" };
+    expect(await renewDeviceIdentityIfDue(UDID, at(4 * DAY))).toEqual({ action: "serial-queried" });
   });
 
   it("asks a device it doesn't know the serial of, then renews it on the answer", async () => {
@@ -1061,7 +1187,8 @@ describe("the address a device enrolled at", () => {
     changeAddress();
     const landed = at(60 * DAY);
     recordMdmDeviceEvent(parsed(connectEvent({ status: "Acknowledged", commandUuid })), landed);
-    recordMdmDeviceEvent(parsed(authenticateEvent()), new Date(landed.getTime() + 5_000));
+    // However long the Authenticate takes to follow.
+    recordMdmDeviceEvent(parsed(authenticateEvent()), new Date(landed.getTime() + 2 * HOUR));
 
     expect(getMdmDevice(UDID)).toMatchObject({
       enrolledBinding: bindingAt(EARLIER_ADDRESS),

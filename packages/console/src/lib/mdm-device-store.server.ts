@@ -14,7 +14,7 @@
 
 import { consoleDb } from "@/lib/console-db.server.ts";
 
-type RenewalStatus = "queued" | "error";
+type RenewalStatus = "queued" | "acknowledged" | "error";
 
 export interface MdmDevice {
   udid: string;
@@ -31,11 +31,17 @@ export interface MdmDevice {
   lastCheckinAt: string;
   serialQueryAttempts: number;
   serialQueriedAt: string | null;
+  /** `queued`: a replacement is waiting for the device. `acknowledged`: the
+   *  device took it but has not authenticated with a new certificate yet.
+   *  `error`: it could not be queued, or the device refused it. */
   renewalStatus: RenewalStatus | null;
+  /** When `renewalStatus` last changed. */
+  renewalStatusAt: string | null;
   renewalCommandUuid: string | null;
   renewalRequestedAt: string | null;
   renewalPushedAt: string | null;
-  /** Renewal commands queued since the last one that worked. */
+  /** Renewal commands that reached the device's queue since the last time it
+   *  authenticated. One that could not be queued is not counted. */
   renewalAttempts: number;
   renewalDetail: string | null;
 }
@@ -50,6 +56,7 @@ interface Row {
   serial_query_attempts: number;
   serial_queried_at: string | null;
   renewal_status: string | null;
+  renewal_status_at: string | null;
   renewal_command_uuid: string | null;
   renewal_requested_at: string | null;
   renewal_pushed_at: string | null;
@@ -58,8 +65,8 @@ interface Row {
 }
 
 const COLUMNS = `udid, serial, identity_issued_at, enrolled_binding, binding_confirmed,
-  last_checkin_at, serial_query_attempts, serial_queried_at, renewal_status, renewal_command_uuid,
-  renewal_requested_at, renewal_pushed_at, renewal_attempts, renewal_detail`;
+  last_checkin_at, serial_query_attempts, serial_queried_at, renewal_status, renewal_status_at,
+  renewal_command_uuid, renewal_requested_at, renewal_pushed_at, renewal_attempts, renewal_detail`;
 
 function fromRow(r: Row): MdmDevice {
   return {
@@ -72,7 +79,12 @@ function fromRow(r: Row): MdmDevice {
     serialQueryAttempts: r.serial_query_attempts,
     serialQueriedAt: r.serial_queried_at,
     renewalStatus:
-      r.renewal_status === "queued" || r.renewal_status === "error" ? r.renewal_status : null,
+      r.renewal_status === "queued" ||
+      r.renewal_status === "acknowledged" ||
+      r.renewal_status === "error"
+        ? r.renewal_status
+        : null,
+    renewalStatusAt: r.renewal_status_at,
     renewalCommandUuid: r.renewal_command_uuid,
     renewalRequestedAt: r.renewal_requested_at,
     renewalPushedAt: r.renewal_pushed_at,
@@ -127,6 +139,7 @@ export function noteDeviceAuthenticated(
          serial_query_attempts = 0,
          serial_queried_at = NULL,
          renewal_status = NULL,
+         renewal_status_at = NULL,
          renewal_command_uuid = NULL,
          renewal_requested_at = NULL,
          renewal_pushed_at = NULL,
@@ -177,6 +190,19 @@ export function claimSerialQuery(udid: string, nowIso: string): void {
     .run(nowIso, udid);
 }
 
+/** The serial query could not be queued: give the attempt back, so an outage
+ *  on our side does not use up the device's budget. The time of the try stays,
+ *  which spaces the next one. */
+export function releaseSerialQuery(udid: string): void {
+  consoleDb()
+    .prepare(
+      `UPDATE mdm_devices
+          SET serial_query_attempts = MAX(serial_query_attempts - 1, 0)
+        WHERE udid = ?`,
+    )
+    .run(udid);
+}
+
 /** Record that a renewal command is about to be queued. Written BEFORE the
  *  network call so two triggers arriving together cannot both queue one. */
 export function claimIdentityRenewal(udid: string, commandUuid: string, nowIso: string): void {
@@ -184,6 +210,7 @@ export function claimIdentityRenewal(udid: string, commandUuid: string, nowIso: 
     .prepare(
       `UPDATE mdm_devices
           SET renewal_status = 'queued',
+              renewal_status_at = ?,
               renewal_command_uuid = ?,
               renewal_requested_at = ?,
               renewal_pushed_at = ?,
@@ -191,7 +218,7 @@ export function claimIdentityRenewal(udid: string, commandUuid: string, nowIso: 
               renewal_detail = NULL
         WHERE udid = ?`,
     )
-    .run(commandUuid, nowIso, nowIso, udid);
+    .run(nowIso, commandUuid, nowIso, nowIso, udid);
 }
 
 export function noteRenewalPushed(udid: string, nowIso: string): void {
@@ -200,25 +227,54 @@ export function noteRenewalPushed(udid: string, nowIso: string): void {
     .run(nowIso, udid);
 }
 
-/** The renewal command `commandUuid` could not be queued, or the device
- *  refused it. A no-op when that command is no longer the one in flight.
- *  Returns whether it applied. */
-export function failIdentityRenewal(udid: string, commandUuid: string, detail: string): boolean {
+/** The renewal command `commandUuid` never reached the device's queue (NanoMDM
+ *  was unreachable or refused it). The attempt is given back: only what a
+ *  device itself did counts toward its budget. A no-op when that command is
+ *  no longer the one in flight. Returns whether it applied. */
+export function releaseIdentityRenewal(
+  udid: string,
+  commandUuid: string,
+  detail: string,
+  nowIso: string,
+): boolean {
   const res = consoleDb()
     .prepare(
-      `UPDATE mdm_devices SET renewal_status = 'error', renewal_detail = ?
+      `UPDATE mdm_devices
+          SET renewal_status = 'error',
+              renewal_status_at = ?,
+              renewal_detail = ?,
+              renewal_attempts = MAX(renewal_attempts - 1, 0)
         WHERE udid = ? AND renewal_command_uuid = ? COLLATE NOCASE`,
     )
-    .run(detail.slice(0, 400), udid, commandUuid);
+    .run(nowIso, detail.slice(0, 400), udid, commandUuid);
   return res.changes > 0;
 }
 
-/** The device acknowledged renewal command `commandUuid`: the replacement
- *  profile is installed, so its identity certificate is new as of now. A
- *  no-op when that command is no longer the one in flight (the Authenticate
- *  the replacement triggers usually gets here first). Returns whether it
- *  applied. */
-export function completeIdentityRenewal(
+/** The device refused renewal command `commandUuid`. A no-op when that command
+ *  is no longer the one in flight. Returns whether it applied. */
+export function failIdentityRenewal(
+  udid: string,
+  commandUuid: string,
+  detail: string,
+  nowIso: string,
+): boolean {
+  const res = consoleDb()
+    .prepare(
+      `UPDATE mdm_devices
+          SET renewal_status = 'error', renewal_status_at = ?, renewal_detail = ?
+        WHERE udid = ? AND renewal_command_uuid = ? COLLATE NOCASE`,
+    )
+    .run(nowIso, detail.slice(0, 400), udid, commandUuid);
+  return res.changes > 0;
+}
+
+/** The device acknowledged renewal command `commandUuid`: it took the
+ *  replacement profile. That is not yet proof of a new certificate. Only the
+ *  Authenticate that should follow is, and it is what resets the row
+ *  (`noteDeviceAuthenticated`), so the certificate's age is left alone here.
+ *  A no-op unless that command is the one still queued (the Authenticate
+ *  usually gets here first). Returns whether it applied. */
+export function acknowledgeIdentityRenewal(
   udid: string,
   commandUuid: string,
   nowIso: string,
@@ -226,14 +282,9 @@ export function completeIdentityRenewal(
   const res = consoleDb()
     .prepare(
       `UPDATE mdm_devices
-          SET identity_issued_at = ?,
-              renewal_status = NULL,
-              renewal_command_uuid = NULL,
-              renewal_requested_at = NULL,
-              renewal_pushed_at = NULL,
-              renewal_attempts = 0,
-              renewal_detail = NULL
-        WHERE udid = ? AND renewal_command_uuid = ? COLLATE NOCASE`,
+          SET renewal_status = 'acknowledged', renewal_status_at = ?, renewal_detail = NULL
+        WHERE udid = ? AND renewal_command_uuid = ? COLLATE NOCASE
+          AND renewal_status = 'queued'`,
     )
     .run(nowIso, udid, commandUuid);
   return res.changes > 0;

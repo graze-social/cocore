@@ -55,6 +55,15 @@
 // its attestation chain (about daily), and when its agent asks for an
 // attestation.
 //
+// WHAT COUNTS AS DONE
+// -------------------
+// Only the Authenticate. A device that acknowledges the replacement has taken
+// the profile, which is not yet a new certificate; if no Authenticate follows,
+// that try failed. A failed try is repeated a day later, then weekly. A
+// command that never reached the device's queue (NanoMDM unreachable) is not
+// a try at all. Renewal never gives a device up for good: the alternative is
+// a certain lockout when its certificate expires.
+//
 // OFF BY DEFAULT. Recording check-ins is always on; commands are sent only
 // when COCORE_MDM_IDENTITY_RENEW_AFTER_DAYS is a positive number.
 // COCORE_MDM_IDENTITY_RENEW_ONLY (comma-separated serials) limits profile
@@ -70,9 +79,9 @@ import {
   isValidUdid,
 } from "@/lib/mdm-coordinator.server.ts";
 import {
+  acknowledgeIdentityRenewal,
   claimIdentityRenewal,
   claimSerialQuery,
-  completeIdentityRenewal,
   failIdentityRenewal,
   findMdmDevicesBySerial,
   forgetMdmDevice,
@@ -80,6 +89,8 @@ import {
   noteDeviceAuthenticated,
   noteDeviceCheckin,
   noteRenewalPushed,
+  releaseIdentityRenewal,
+  releaseSerialQuery,
   type MdmDevice,
 } from "@/lib/mdm-device-store.server.ts";
 import { formerMdmAddressDeclared } from "@/lib/mdm-policy-hosts.ts";
@@ -95,15 +106,20 @@ const SERIAL_QUERY_MAX_ATTEMPTS = 3;
 const RENEWAL_REPUSH_MS = 6 * HOUR_MS;
 /** A renewal still unanswered after this long is queued afresh. */
 const RENEWAL_STALE_MS = 7 * DAY_MS;
-/** A renewal the device refused is tried again after this long. */
+/** A renewal that failed is tried again this long after the failure. */
 const RENEWAL_RETRY_MS = DAY_MS;
-/** Renewal commands queued for one device between two successes. A refusal is
- *  usually systematic (the device enrolled against other values), so we stop
- *  instead of re-sending a profile it will keep rejecting. */
+/** Renewal commands that may reach one device at the daily pace between two
+ *  Authenticates. A refusal is usually systematic (the device enrolled against
+ *  other values), so after this many the pace drops to RENEWAL_SLOW_RETRY_MS.
+ *  It never stops altogether: a device left alone is certain to be locked out
+ *  when its certificate expires, and one more refused command costs little. */
 const RENEWAL_MAX_ATTEMPTS = 3;
-/** An Authenticate this soon after the start of the device's current identity
- *  belongs to the same enrollment. It is how the Authenticate that follows an
- *  acknowledged replacement is recognised: the two arrive in either order. */
+/** The pace after RENEWAL_MAX_ATTEMPTS, and only for a device that has checked
+ *  in since its last failure, so commands do not pile up for one that is gone. */
+const RENEWAL_SLOW_RETRY_MS = 7 * DAY_MS;
+/** How long after acknowledging a replacement a device is given to send the
+ *  Authenticate that proves it has a new certificate. Past this, the
+ *  acknowledgement counts as a failed attempt. */
 const RENEWAL_LANDING_MS = 15 * 60_000;
 
 function env(name: string): string | undefined {
@@ -159,7 +175,15 @@ function extractErrorDetail(xml: string): string | null {
   const domain = plistString(xml, "ErrorDomain");
   const text = plistString(xml, "USEnglishDescription") ?? plistString(xml, "LocalizedDescription");
   const head = [domain, code].filter(Boolean).join(" ");
-  const detail = [head, text].filter(Boolean).join(": ");
+  // The device wrote this text and it goes into our log and database: keep it
+  // on one line, with no control characters.
+  const detail = [head, text]
+    .filter(Boolean)
+    .join(": ")
+    // oxlint-disable-next-line no-control-regex -- removing them is the point
+    .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
   return detail.length > 0 ? detail.slice(0, 300) : null;
 }
 
@@ -227,13 +251,19 @@ export function parseNanomdmDeviceEvent(payload: unknown): MdmDeviceEvent | null
  *  For a new enrollment that profile named the configured address. For a
  *  replacement it named the address already on the device's row, whatever the
  *  configuration says by the time the device collects it, so that one is kept.
- *  The row tells the two apart: a replacement is in flight, or the device's
- *  identity began moments ago (it has just acknowledged one). */
-function bindingAtAuthenticate(before: MdmDevice | null, now: Date): string | null {
+ *  The row tells the two apart: a replacement is in flight, queued or already
+ *  acknowledged (the acknowledgement and the Authenticate arrive in either
+ *  order).
+ *
+ *  Known limit: an owner who removes the profile and enrolls again while a
+ *  replacement is in flight, and whose CheckOut never reaches us, is read as
+ *  that replacement landing. If the configured address changed in between,
+ *  the row keeps the earlier one and the device is skipped from then on. That
+ *  errs toward sending nothing. */
+function bindingAtAuthenticate(before: MdmDevice | null): string | null {
   const replacementLanding =
     before !== null &&
-    (before.renewalStatus === "queued" ||
-      msSince(before.identityIssuedAt, now) < RENEWAL_LANDING_MS);
+    (before.renewalStatus === "queued" || before.renewalStatus === "acknowledged");
   return (replacementLanding ? before.enrolledBinding : null) ?? enrollmentBinding();
 }
 
@@ -250,7 +280,7 @@ export function recordMdmDeviceEvent(event: MdmDeviceEvent, now: Date = new Date
   switch (event.kind) {
     case "authenticate": {
       const before = getMdmDevice(event.udid);
-      noteDeviceAuthenticated(event.udid, event.serial, bindingAtAuthenticate(before, now), nowIso);
+      noteDeviceAuthenticated(event.udid, event.serial, bindingAtAuthenticate(before), nowIso);
       const serial = event.serial ?? before?.serial ?? null;
       // NanoMDM empties a device's command queue when it authenticates, so an
       // attestation command we queued earlier is gone. Let the next request
@@ -258,7 +288,9 @@ export function recordMdmDeviceEvent(event: MdmDeviceEvent, now: Date = new Date
       if (serial) expireExpectedAttestationRequest(serial);
       console.log(
         `[mdm] device authenticated: serial=${serial ?? "unknown"}` +
-          (before?.renewalStatus === "queued" ? " (identity renewal confirmed)" : ""),
+          (before?.renewalStatus === "queued" || before?.renewalStatus === "acknowledged"
+            ? " (identity renewal confirmed)"
+            : ""),
       );
       return;
     }
@@ -269,15 +301,17 @@ export function recordMdmDeviceEvent(event: MdmDeviceEvent, now: Date = new Date
       noteDeviceCheckin(event.udid, event.serial, bindingAtFirstSight(), nowIso);
       if (!event.commandUuid) return;
       if (event.status === "Acknowledged") {
-        if (completeIdentityRenewal(event.udid, event.commandUuid, nowIso)) {
+        // Taking the profile is not yet a new certificate: the Authenticate
+        // that follows is, and it is what closes the renewal.
+        if (acknowledgeIdentityRenewal(event.udid, event.commandUuid, nowIso)) {
           console.log(
             `[mdm] identity renewal acknowledged: serial=${event.serial ?? "unknown"} ` +
-              `command=${event.commandUuid}`,
+              `command=${event.commandUuid}; waiting for the device to authenticate`,
           );
         }
       } else if (event.status === "Error" || event.status === "CommandFormatError") {
         const detail = event.errorDetail ?? `device answered ${event.status}`;
-        if (failIdentityRenewal(event.udid, event.commandUuid, detail)) {
+        if (failIdentityRenewal(event.udid, event.commandUuid, detail, nowIso)) {
           console.warn(
             `[mdm] identity renewal refused by the device: command=${event.commandUuid} ${detail}`,
           );
@@ -383,6 +417,9 @@ export function decideIdentityRenewal(
 
   const mayQueue = device.renewalAttempts < RENEWAL_MAX_ATTEMPTS;
   if (device.renewalStatus === "queued") {
+    // The command is still in NanoMDM's queue, so a nudge is normally enough.
+    // A fresh one covers a queue that was emptied; bounded, because a device
+    // that never collects would otherwise gather one a week.
     const stale = msSince(device.renewalRequestedAt, now) >= RENEWAL_STALE_MS;
     if (!(stale && mayQueue)) {
       const lastPush = device.renewalPushedAt ?? device.renewalRequestedAt;
@@ -392,13 +429,27 @@ export function decideIdentityRenewal(
     }
     return { action: "renew", serial: device.serial };
   }
-  if (device.renewalStatus === "error") {
-    if (!mayQueue)
-      return { action: "none", reason: "renewal refused; waiting for a re-enrollment" };
-    if (msSince(device.renewalRequestedAt, now) < RENEWAL_RETRY_MS) {
-      return { action: "none", reason: "renewal refused; retrying later" };
+  if (device.renewalStatus === "acknowledged" || device.renewalStatus === "error") {
+    // The wait runs from the failure itself, not from when the command was
+    // queued: a device that answers days later must not be re-sent at once.
+    const failedAt = device.renewalStatusAt ?? device.renewalRequestedAt;
+    const sinceFailure = msSince(failedAt, now);
+    if (device.renewalStatus === "acknowledged" && sinceFailure < RENEWAL_LANDING_MS) {
+      return { action: "none", reason: "acknowledged; waiting for the device to authenticate" };
     }
-    return { action: "renew", serial: device.serial };
+    const what =
+      device.renewalStatus === "acknowledged"
+        ? "renewal acknowledged without a new certificate"
+        : "renewal failed";
+    if (mayQueue) {
+      return sinceFailure >= RENEWAL_RETRY_MS
+        ? { action: "renew", serial: device.serial }
+        : { action: "none", reason: `${what}; retrying later` };
+    }
+    const heardSince = failedAt !== null && Date.parse(device.lastCheckinAt) > Date.parse(failedAt);
+    return sinceFailure >= RENEWAL_SLOW_RETRY_MS && heardSince
+      ? { action: "renew", serial: device.serial }
+      : { action: "none", reason: `${what} repeatedly; retrying weekly` };
   }
 
   // A device first heard from mid-life has no known certificate age. Its
@@ -519,6 +570,7 @@ export async function renewDeviceIdentityIfDue(
         buildSerialQueryCommand(crypto.randomUUID().toUpperCase()),
       );
       if (failure) {
+        releaseSerialQuery(device.udid);
         console.warn(`[mdm] could not ask a device for its serial: ${failure}`);
         return { action: "none", reason: failure };
       }
@@ -537,13 +589,19 @@ export async function renewDeviceIdentityIfDue(
         buildInstallProfileCommand(commandUuid, profile),
       );
       if (failure) {
-        failIdentityRenewal(device.udid, commandUuid, failure);
+        releaseIdentityRenewal(device.udid, commandUuid, failure, nowIso);
         console.warn(
           `[mdm] identity renewal could not be queued: serial=${decision.serial} ${failure}`,
         );
         return { action: "renewal-failed", detail: failure };
       }
       await push(api, device.udid);
+      if (device.renewalStatus === "acknowledged") {
+        console.warn(
+          `[mdm] identity renewal acknowledged earlier but the device never authenticated ` +
+            `with a new certificate: serial=${decision.serial}; sending it again`,
+        );
+      }
       console.log(
         `[mdm] identity renewal queued: serial=${decision.serial} command=${commandUuid}`,
       );
