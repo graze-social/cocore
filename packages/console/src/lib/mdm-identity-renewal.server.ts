@@ -23,8 +23,28 @@
 // What macOS will not accept in a replacement is a different push topic,
 // ServerURL or CheckInURL, an added access right, or a changed per-user
 // capability. The profile comes from the same renderer as the original
-// (mdm-coordinator.server.ts) so those cannot drift, and a device that
-// enrolled against other values is left alone.
+// (mdm-coordinator.server.ts) so those cannot drift.
+//
+// THE ADDRESS A DEVICE ENROLLED AT
+// --------------------------------
+// The configured address may change while devices stay enrolled at the one
+// they were given, and a replacement can never move a device: it has to name
+// the address the device already uses. So each row keeps the topic and URLs
+// the device enrolled against. They are written once and never refreshed from
+// configuration:
+//
+//   - at Authenticate, the configuration in force, because the device has just
+//     installed a profile this console rendered;
+//   - for a device first heard from mid-life, the configuration in force at
+//     that first check-in, marked as an assumption. If the settings say the
+//     address was ever different (COCORE_MDM_FORMER_HOSTS), no assumption is
+//     made and the address stays unknown.
+//
+// A device is sent a replacement only when the address on its row equals the
+// configured one. An unknown address is skipped, and so is an assumed one once
+// the settings name a former address. Skipping costs that device its renewal:
+// it has to enroll again. What this rules out is the other mistake, a profile
+// naming an address the device never enrolled at.
 //
 // HOW IT RUNS
 // -----------
@@ -62,6 +82,7 @@ import {
   noteRenewalPushed,
   type MdmDevice,
 } from "@/lib/mdm-device-store.server.ts";
+import { formerMdmAddressDeclared } from "@/lib/mdm-policy-hosts.ts";
 
 const HOUR_MS = 60 * 60_000;
 const DAY_MS = 24 * HOUR_MS;
@@ -80,6 +101,10 @@ const RENEWAL_RETRY_MS = DAY_MS;
  *  usually systematic (the device enrolled against other values), so we stop
  *  instead of re-sending a profile it will keep rejecting. */
 const RENEWAL_MAX_ATTEMPTS = 3;
+/** An Authenticate this soon after the start of the device's current identity
+ *  belongs to the same enrollment. It is how the Authenticate that follows an
+ *  acknowledged replacement is recognised: the two arrive in either order. */
+const RENEWAL_LANDING_MS = 15 * 60_000;
 
 function env(name: string): string | undefined {
   const v = process.env[name];
@@ -196,13 +221,36 @@ export function parseNanomdmDeviceEvent(payload: unknown): MdmDeviceEvent | null
   };
 }
 
+/** The address to record for a device that has just sent Authenticate.
+ *
+ *  A device authenticates after installing a profile this console rendered.
+ *  For a new enrollment that profile named the configured address. For a
+ *  replacement it named the address already on the device's row, whatever the
+ *  configuration says by the time the device collects it, so that one is kept.
+ *  The row tells the two apart: a replacement is in flight, or the device's
+ *  identity began moments ago (it has just acknowledged one). */
+function bindingAtAuthenticate(before: MdmDevice | null, now: Date): string | null {
+  const replacementLanding =
+    before !== null &&
+    (before.renewalStatus === "queued" ||
+      msSince(before.identityIssuedAt, now) < RENEWAL_LANDING_MS);
+  return (replacementLanding ? before.enrolledBinding : null) ?? enrollmentBinding();
+}
+
+/** The address to take a device as enrolled at when it is first heard from
+ *  mid-life: the configured one, unless the settings say the address was ever
+ *  different, in which case there is no telling which of them it uses. */
+function bindingAtFirstSight(): string | null {
+  return formerMdmAddressDeclared() ? null : enrollmentBinding();
+}
+
 /** Write down what the device did. Synchronous and local: no network. */
 export function recordMdmDeviceEvent(event: MdmDeviceEvent, now: Date = new Date()): void {
   const nowIso = now.toISOString();
   switch (event.kind) {
     case "authenticate": {
       const before = getMdmDevice(event.udid);
-      noteDeviceAuthenticated(event.udid, event.serial, enrollmentBinding(), nowIso);
+      noteDeviceAuthenticated(event.udid, event.serial, bindingAtAuthenticate(before, now), nowIso);
       const serial = event.serial ?? before?.serial ?? null;
       // NanoMDM empties a device's command queue when it authenticates, so an
       // attestation command we queued earlier is gone. Let the next request
@@ -215,10 +263,10 @@ export function recordMdmDeviceEvent(event: MdmDeviceEvent, now: Date = new Date
       return;
     }
     case "token-update":
-      noteDeviceCheckin(event.udid, null, nowIso);
+      noteDeviceCheckin(event.udid, null, bindingAtFirstSight(), nowIso);
       return;
     case "connect": {
-      noteDeviceCheckin(event.udid, event.serial, nowIso);
+      noteDeviceCheckin(event.udid, event.serial, bindingAtFirstSight(), nowIso);
       if (!event.commandUuid) return;
       if (event.status === "Acknowledged") {
         if (completeIdentityRenewal(event.udid, event.commandUuid, nowIso)) {
@@ -255,6 +303,9 @@ export interface IdentityRenewalPolicy {
   onlySerials: ReadonlySet<string> | null;
   /** The topic + URLs a replacement would carry (`enrollmentBinding()`). */
   binding: string;
+  /** The settings say the address was ever a different one, so an enrollment
+   *  address that was only assumed is no longer good enough. */
+  formerAddressDeclared: boolean;
 }
 
 /** The renewal policy from the environment, or null when renewal is off (the
@@ -275,7 +326,12 @@ export function identityRenewalPolicy(): IdentityRenewalPolicy | null {
           .map((s) => s.toUpperCase()),
       )
     : null;
-  return { renewAfterMs: days * DAY_MS, onlySerials, binding };
+  return {
+    renewAfterMs: days * DAY_MS,
+    onlySerials,
+    binding,
+    formerAddressDeclared: formerMdmAddressDeclared(),
+  };
 }
 
 export type RenewalDecision =
@@ -298,8 +354,18 @@ export function decideIdentityRenewal(
   policy: IdentityRenewalPolicy,
   now: Date,
 ): RenewalDecision {
-  if (device.enrolledBinding && device.enrolledBinding !== policy.binding) {
+  // A replacement has to name the address the device enrolled at, and only
+  // the configured one can be rendered. Nothing at all is sent to a device
+  // whose address is unknown, is a different one, or was only assumed while
+  // the settings now say the address has changed.
+  if (!device.enrolledBinding) {
+    return { action: "none", reason: "enrollment address not known" };
+  }
+  if (device.enrolledBinding !== policy.binding) {
     return { action: "none", reason: "enrolled against a different address or topic" };
+  }
+  if (!device.bindingConfirmed && policy.formerAddressDeclared) {
+    return { action: "none", reason: "enrollment address not known" };
   }
 
   // The profile is keyed by serial and only the device's own word for it is
@@ -335,7 +401,7 @@ export function decideIdentityRenewal(
     return { action: "renew", serial: device.serial };
   }
 
-  // A device first seen mid-life has no known certificate age. Its
+  // A device first heard from mid-life has no known certificate age. Its
   // certificate may be about to expire, so treat it as due.
   return msSince(device.identityIssuedAt, now) >= policy.renewAfterMs
     ? { action: "renew", serial: device.serial }

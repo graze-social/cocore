@@ -427,10 +427,35 @@ The owner is not asked anything.
 macOS rejects a replacement whose MDM payload has a different `Topic`,
 `ServerURL` or `CheckInURL`, an added access right, or a changed per-user
 capability. The replacement comes from the same renderer as the original, and
-the console records the topic and URLs each device enrolled against. If
-`COCORE_MDM_TOPIC`, `COCORE_MDM_SERVER_URL` or `COCORE_MDM_CHECKIN_URL` has
-changed since, that device is skipped: it has to enroll again
-(`COCORE_MDM_FORMER_HOSTS` is how the app tells its owner).
+the console records the topic and URLs each device enrolled against
+(`enrolled_binding`). That record is written once and never refreshed from
+configuration, because the configured address may change while devices stay
+enrolled at the one they were given:
+
+- A device that sends `Authenticate` has just installed a profile this console
+  rendered, so it is recorded at the configured address
+  (`binding_confirmed = 1`). The `Authenticate` that follows a replacement
+  keeps the address already on the row.
+- A device first heard from through an ordinary check-in is recorded at the
+  address configured at that moment, as an assumption
+  (`binding_confirmed = 0`). If `COCORE_MDM_FORMER_HOSTS` names any host other
+  than the current one, no assumption is made and the address stays empty.
+
+A replacement goes only to a device whose recorded address equals the
+configured one. These are skipped, with nothing sent to them at all:
+
+- a device recorded at a different `Topic`, `ServerURL` or `CheckInURL`;
+- a device with no address on record;
+- a device whose address was only assumed, once `COCORE_MDM_FORMER_HOSTS`
+  names a former host.
+
+A skipped device keeps working until its certificate expires and then has to
+enroll again (`COCORE_MDM_FORMER_HOSTS` is also how the app tells its owner).
+So if the address is ever going to change, set `COCORE_MDM_FORMER_HOSTS` in the
+same change as `COCORE_MDM_SERVER_URL`, and expect devices enrolled at the
+earlier address to need re-enrolling: a replacement cannot move a device to
+another address. To list the devices renewal will not touch, compare
+`enrolled_binding` in `mdm_devices` with the current topic and URLs.
 
 The replacement leaves out the ACME attestation payload. Nothing reads the
 identity it creates, and a profile installs all-or-nothing.
@@ -463,11 +488,12 @@ provisioner's `claims` in step-ca (`defaultTLSCertDuration` /
 after the change.
 
 A device that enrolled before the console kept this table becomes known at its
-next check-in. Its certificate's age is unknown, so with renewal on it is
-renewed straight away, after one read-only `DeviceInformation` query for its
-serial (the profile is keyed by serial, and only the device's own answer is
-used). That query is sent to any such device once renewal is on, whether or not
-it is in `COCORE_MDM_IDENTITY_RENEW_ONLY`.
+next check-in, and is taken to have enrolled at the address configured then
+(see above for when that assumption is not made). Its certificate's age is
+unknown, so with renewal on it is renewed straight away, after one read-only
+`DeviceInformation` query for its serial (the profile is keyed by serial, and
+only the device's own answer is used). That query is sent to any such device
+once renewal is on, whether or not it is in `COCORE_MDM_IDENTITY_RENEW_ONLY`.
 
 ### Try it on one Mac first
 

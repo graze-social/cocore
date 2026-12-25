@@ -186,8 +186,14 @@ CREATE TABLE IF NOT EXISTS mdm_devices (
   identity_issued_at TEXT,
   -- The push topic and URLs the device enrolled against. macOS rejects a
   -- replacement profile that changes any of them, so a device whose value
-  -- differs from the current configuration is left alone.
+  -- differs from the current configuration is left alone, and so is one with
+  -- no value on record. Once written it is not rewritten from configuration,
+  -- which may change during the life of an enrollment.
   enrolled_binding TEXT,
+  -- 1 when enrolled_binding was recorded as the device enrolled (it sent
+  -- Authenticate). 0 when it is the configuration in force the first time the
+  -- device was heard from mid-life, which is an assumption.
+  binding_confirmed INTEGER NOT NULL DEFAULT 0,
   last_checkin_at TEXT NOT NULL,
   serial_query_attempts INTEGER NOT NULL DEFAULT 0,
   serial_queried_at TEXT,
@@ -258,6 +264,10 @@ const REQUIRED_COLUMNS: TableSpec[] = [
       { name: "created_at", defSql: "TEXT NOT NULL DEFAULT ''" },
       { name: "updated_at", defSql: "TEXT NOT NULL DEFAULT ''" },
     ],
+  },
+  {
+    table: "mdm_devices",
+    columns: [{ name: "binding_confirmed", defSql: "INTEGER NOT NULL DEFAULT 0" }],
   },
 ];
 

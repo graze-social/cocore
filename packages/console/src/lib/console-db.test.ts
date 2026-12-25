@@ -102,3 +102,35 @@ test("migration: missing tables aren't created by runMigrations (CREATE TABLE ha
   );
   assert.ok(cols.includes("stripe_dispute_id"));
 });
+
+test("migration: an mdm_devices table from before binding_confirmed gains it, unconfirmed", () => {
+  // A database that created the table before the column existed. A row's
+  // enrollment address must not read as confirmed just because it is there.
+  const legacy = new Database(dbPath);
+  legacy.exec(`
+    CREATE TABLE mdm_devices (
+      udid TEXT PRIMARY KEY COLLATE NOCASE,
+      serial TEXT COLLATE NOCASE,
+      identity_issued_at TEXT,
+      enrolled_binding TEXT,
+      last_checkin_at TEXT NOT NULL,
+      serial_query_attempts INTEGER NOT NULL DEFAULT 0,
+      serial_queried_at TEXT,
+      renewal_status TEXT,
+      renewal_command_uuid TEXT,
+      renewal_requested_at TEXT,
+      renewal_pushed_at TEXT,
+      renewal_attempts INTEGER NOT NULL DEFAULT 0,
+      renewal_detail TEXT
+    );
+    INSERT INTO mdm_devices (udid, enrolled_binding, last_checkin_at)
+      VALUES ('A1B2C3D4-1111-2222-3333-444455556666', 'topic url url', '2026-06-01T00:00:00.000Z');
+  `);
+  legacy.close();
+
+  const db = consoleDb();
+  const row = db.prepare(`SELECT binding_confirmed FROM mdm_devices`).get() as {
+    binding_confirmed: number;
+  };
+  assert.equal(row.binding_confirmed, 0);
+});

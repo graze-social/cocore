@@ -122,6 +122,7 @@ const ENV_KEYS = [
   "COCORE_NANOMDM_WEBHOOK_KEY",
   "COCORE_MDM_IDENTITY_RENEW_AFTER_DAYS",
   "COCORE_MDM_IDENTITY_RENEW_ONLY",
+  "COCORE_MDM_FORMER_HOSTS",
 ] as const;
 
 const saved: Record<string, string | undefined> = {};

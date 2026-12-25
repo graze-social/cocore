@@ -4,7 +4,8 @@
 // NanoMDM refuse every check-in, after which nothing can reach the Mac again.
 // So the replacement has to (a) be a profile macOS will accept as a
 // replacement, (b) go out while the old certificate still works, (c) go out
-// once, not in a loop, and (d) stay off until an operator turns it on.
+// once, not in a loop, (d) stay off until an operator turns it on, and (e)
+// never name an address other than the one the Mac enrolled at.
 //
 // The store is the real SQLite schema (a temp file per test); NanoMDM's API is
 // a stubbed fetch, so every command we would send is visible. Nothing here
@@ -177,6 +178,7 @@ const ENV_KEYS = [
   "COCORE_MDM_SCEP_CHALLENGE",
   "COCORE_MDM_SERVER_URL",
   "COCORE_MDM_CHECKIN_URL",
+  "COCORE_MDM_FORMER_HOSTS",
   "COCORE_MDM_TOPIC",
   "COCORE_MDM_ROOT_CA_PEM",
   "COCORE_MDM_INTERMEDIATE_CA_PEM",
@@ -269,6 +271,31 @@ function turnOn(days = "45"): void {
 /** A device that enrolled at T0 with the serial on record. */
 function enroll(udid = UDID, serial: string | null = SERIAL): void {
   recordMdmDeviceEvent(parsed(authenticateEvent(udid, serial)), T0);
+}
+
+// ---- the management address, which may change while devices stay enrolled --
+
+const ADDRESS = "https://mdm.example.test/mdm";
+const EARLIER_ADDRESS = "https://old.example.test/mdm";
+const EARLIER_HOST = "old.example.test";
+/** What a device row records for an enrollment at `address`. */
+const bindingAt = (address: string) => `com.apple.mgmt.External.abc ${address} ${address}`;
+
+function setAddress(address: string): void {
+  process.env["COCORE_MDM_SERVER_URL"] = address;
+}
+
+/** The settings as they are after the address has changed, with the earlier
+ *  one declared. */
+function changeAddress(): void {
+  setAddress(ADDRESS);
+  process.env["COCORE_MDM_FORMER_HOSTS"] = EARLIER_HOST;
+}
+
+/** A device heard from for the first time through an ordinary check-in: it
+ *  enrolled before the console kept a row for it. */
+function firstHeardFromMidLife(when: Date = T0): void {
+  recordMdmDeviceEvent(parsed(connectEvent({ serial: SERIAL })), when);
 }
 
 // ---------------------------------------------------------------------------
@@ -466,7 +493,17 @@ describe("identityRenewalPolicy — off unless an operator turns it on", () => {
       onlySerials: null,
       binding:
         "com.apple.mgmt.External.abc https://mdm.example.test/mdm https://mdm.example.test/mdm",
+      formerAddressDeclared: false,
     });
+  });
+
+  it("notes when the settings name a former address", () => {
+    turnOn();
+    process.env["COCORE_MDM_FORMER_HOSTS"] = EARLIER_HOST;
+    expect(identityRenewalPolicy()!.formerAddressDeclared).toBe(true);
+    // The current host is not a former one, whatever the list says.
+    process.env["COCORE_MDM_FORMER_HOSTS"] = "mdm.example.test";
+    expect(identityRenewalPolicy()!.formerAddressDeclared).toBe(false);
   });
 
   it("reads the serial list, case-insensitively", () => {
@@ -487,12 +524,14 @@ describe("decideIdentityRenewal", () => {
     renewAfterMs: 45 * DAY,
     onlySerials: null,
     binding: "topic https://mdm.example.test/mdm https://mdm.example.test/mdm",
+    formerAddressDeclared: false,
   };
   const device = (over: Partial<MdmDevice> = {}): MdmDevice => ({
     udid: UDID,
     serial: SERIAL,
     identityIssuedAt: T0.toISOString(),
     enrolledBinding: policy.binding,
+    bindingConfirmed: true,
     lastCheckinAt: T0.toISOString(),
     serialQueryAttempts: 0,
     serialQueriedAt: null,
@@ -522,9 +561,33 @@ describe("decideIdentityRenewal", () => {
     const d = device({
       enrolledBinding: "topic https://mdm.example.test/old https://mdm.example.test/old",
     });
-    expect(decide(d, 90 * DAY)).toMatchObject({ action: "none" });
-    // …but not one whose enrollment values were never recorded.
-    expect(decide(device({ enrolledBinding: null }), 90 * DAY).action).toBe("renew");
+    expect(decide(d, 90 * DAY)).toEqual({
+      action: "none",
+      reason: "enrolled against a different address or topic",
+    });
+  });
+
+  it("leaves alone a device whose enrollment address is not on record", () => {
+    const unknown = device({ enrolledBinding: null, bindingConfirmed: false });
+    expect(decide(unknown, 90 * DAY)).toEqual({
+      action: "none",
+      reason: "enrollment address not known",
+    });
+    // Not even the read-only serial query goes to it.
+    expect(decide({ ...unknown, serial: null }, 90 * DAY).action).toBe("none");
+  });
+
+  it("trusts an assumed address only until the settings name a former one", () => {
+    const assumed = device({ bindingConfirmed: false });
+    expect(decide(assumed, 90 * DAY).action).toBe("renew");
+
+    const afterChange = { ...policy, formerAddressDeclared: true };
+    expect(decide(assumed, 90 * DAY, afterChange)).toEqual({
+      action: "none",
+      reason: "enrollment address not known",
+    });
+    // An address recorded as the device enrolled still stands.
+    expect(decide(device(), 90 * DAY, afterChange).action).toBe("renew");
   });
 
   it("asks for the serial first, a bounded number of times a day apart", () => {
@@ -601,6 +664,7 @@ describe("recording check-ins (always on)", () => {
       identityIssuedAt: T0.toISOString(),
       enrolledBinding:
         "com.apple.mgmt.External.abc https://mdm.example.test/mdm https://mdm.example.test/mdm",
+      bindingConfirmed: true,
       lastCheckinAt: at(1000).toISOString(),
       renewalStatus: null,
     });
@@ -615,7 +679,6 @@ describe("recording check-ins (always on)", () => {
     expect(getMdmDevice(UDID)).toMatchObject({
       serial: null,
       identityIssuedAt: null,
-      enrolledBinding: null,
       lastCheckinAt: T0.toISOString(),
     });
   });
@@ -848,6 +911,193 @@ describe("renewing a device's identity certificate", () => {
     expect(await renewDeviceIdentityIfDue(UDID, at(60 * DAY))).toMatchObject({ action: "none" });
     expect(calls).toEqual([]);
     expect(getMdmDevice(UDID)?.renewalStatus).toBeNull();
+  });
+});
+
+// A replacement profile has to name the address the device enrolled at. The
+// configured address may change while devices stay enrolled at the earlier one,
+// so what matters is the address on the device's row, and that it is never
+// refreshed from the settings.
+describe("the address a device enrolled at", () => {
+  beforeEach(() => turnOn("45"));
+
+  it("is the one in force when the device is first heard from mid-life, as an assumption", async () => {
+    firstHeardFromMidLife();
+    expect(getMdmDevice(UDID)).toMatchObject({
+      enrolledBinding: bindingAt(ADDRESS),
+      bindingConfirmed: false,
+    });
+    // With no sign of any other address, that is enough to renew on.
+    expect((await renewDeviceIdentityIfDue(UDID, at(HOUR))).action).toBe("renewal-queued");
+    expect(profileIn(enqueues()[0]!.body)).toContain(`<string>${ADDRESS}</string>`);
+  });
+
+  it("is recorded by a TokenUpdate too, when that is the first thing heard", () => {
+    recordMdmDeviceEvent(parsed(tokenUpdateEvent()), T0);
+    expect(getMdmDevice(UDID)).toMatchObject({
+      enrolledBinding: bindingAt(ADDRESS),
+      bindingConfirmed: false,
+    });
+  });
+
+  it("stays what it was when the configured address changes between two checks", async () => {
+    // Heard from, and checked, while the earlier address is the configured
+    // one. The trial list keeps this first check from sending anything.
+    setAddress(EARLIER_ADDRESS);
+    firstHeardFromMidLife();
+    process.env["COCORE_MDM_IDENTITY_RENEW_ONLY"] = OTHER_SERIAL;
+    expect(await renewDeviceIdentityIfDue(UDID, at(HOUR))).toMatchObject({
+      action: "none",
+      reason: "not in COCORE_MDM_IDENTITY_RENEW_ONLY",
+    });
+    delete process.env["COCORE_MDM_IDENTITY_RENEW_ONLY"];
+
+    // The address changes. Nothing else about the device does: its
+    // certificate is still due and it keeps checking in.
+    setAddress(ADDRESS);
+    const skipped = { action: "none", reason: "enrolled against a different address or topic" };
+    expect(await renewDeviceIdentityIfDue(UDID, at(DAY))).toEqual(skipped);
+    recordMdmDeviceEvent(parsed(connectEvent()), at(2 * DAY));
+    recordMdmDeviceEvent(parsed(tokenUpdateEvent()), at(2 * DAY));
+    expect(await renewDeviceIdentityIfDue(UDID, at(3 * DAY))).toEqual(skipped);
+    expect(await checkIdentityRenewal({ serial: SERIAL }, at(200 * DAY))).toEqual([skipped]);
+
+    expect(getMdmDevice(UDID)!.enrolledBinding).toBe(bindingAt(EARLIER_ADDRESS));
+    expect(calls).toEqual([]);
+  });
+
+  it("stays what it was for an enrolled device too, and nothing is sent after the change", async () => {
+    setAddress(EARLIER_ADDRESS);
+    enroll();
+    changeAddress();
+    recordMdmDeviceEvent(parsed(connectEvent()), at(DAY));
+    expect(await renewDeviceIdentityIfDue(UDID, at(60 * DAY))).toMatchObject({
+      action: "none",
+      reason: "enrolled against a different address or topic",
+    });
+    expect(getMdmDevice(UDID)).toMatchObject({
+      enrolledBinding: bindingAt(EARLIER_ADDRESS),
+      bindingConfirmed: true,
+    });
+    expect(calls).toEqual([]);
+  });
+
+  it("is left unknown for a device first heard from once a former address is declared", async () => {
+    changeAddress();
+    recordMdmDeviceEvent(parsed(connectEvent()), T0);
+    expect(getMdmDevice(UDID)).toMatchObject({ enrolledBinding: null, bindingConfirmed: false });
+
+    const skipped = { action: "none", reason: "enrollment address not known" };
+    expect(await renewDeviceIdentityIfDue(UDID, at(HOUR))).toEqual(skipped);
+    // Later check-ins do not turn the unknown into a guess…
+    recordMdmDeviceEvent(parsed(connectEvent({ serial: SERIAL })), at(DAY));
+    expect(await renewDeviceIdentityIfDue(UDID, at(200 * DAY))).toEqual(skipped);
+    expect(getMdmDevice(UDID)!.enrolledBinding).toBeNull();
+    // …and nothing was sent, not even the serial query.
+    expect(calls).toEqual([]);
+  });
+
+  it("is not taken on trust if it was assumed before the former address was declared", async () => {
+    // The address has already changed but the settings do not say so yet, so
+    // a device still enrolled at the earlier one is taken to be at this one.
+    firstHeardFromMidLife();
+    expect(getMdmDevice(UDID)!.enrolledBinding).toBe(bindingAt(ADDRESS));
+
+    // Once they do say so, that guess no longer counts.
+    process.env["COCORE_MDM_FORMER_HOSTS"] = EARLIER_HOST;
+    expect(await renewDeviceIdentityIfDue(UDID, at(HOUR))).toEqual({
+      action: "none",
+      reason: "enrollment address not known",
+    });
+    expect(calls).toEqual([]);
+
+    // Enrolling again settles it: that profile named the configured address.
+    recordMdmDeviceEvent(parsed(authenticateEvent()), at(DAY));
+    expect(getMdmDevice(UDID)).toMatchObject({
+      enrolledBinding: bindingAt(ADDRESS),
+      bindingConfirmed: true,
+    });
+    expect((await renewDeviceIdentityIfDue(UDID, at(DAY + 46 * DAY))).action).toBe(
+      "renewal-queued",
+    );
+  });
+
+  it("is kept when a replacement queued before the change lands after it", async () => {
+    setAddress(EARLIER_ADDRESS);
+    enroll();
+    await renewDeviceIdentityIfDue(UDID, at(46 * DAY));
+    expect(profileIn(enqueues()[0]!.body)).toContain(`<string>${EARLIER_ADDRESS}</string>`);
+
+    changeAddress();
+    // No nudge and no fresh command while it waits to be collected.
+    expect(await renewDeviceIdentityIfDue(UDID, at(46 * DAY + 8 * DAY))).toMatchObject({
+      action: "none",
+      reason: "enrolled against a different address or topic",
+    });
+    // The device collects the replacement, which named the earlier address,
+    // and authenticates.
+    recordMdmDeviceEvent(parsed(authenticateEvent()), at(60 * DAY));
+    expect(getMdmDevice(UDID)).toMatchObject({
+      enrolledBinding: bindingAt(EARLIER_ADDRESS),
+      bindingConfirmed: true,
+      identityIssuedAt: at(60 * DAY).toISOString(),
+      renewalStatus: null,
+    });
+
+    expect(await renewDeviceIdentityIfDue(UDID, at(60 * DAY + 46 * DAY))).toMatchObject({
+      action: "none",
+      reason: "enrolled against a different address or topic",
+    });
+    expect(enqueues()).toHaveLength(1);
+    expect(pushes()).toHaveLength(1);
+  });
+
+  it("is kept when the acknowledgement arrives before the Authenticate", async () => {
+    setAddress(EARLIER_ADDRESS);
+    enroll();
+    await renewDeviceIdentityIfDue(UDID, at(46 * DAY));
+    const commandUuid = getMdmDevice(UDID)!.renewalCommandUuid!;
+
+    changeAddress();
+    const landed = at(60 * DAY);
+    recordMdmDeviceEvent(parsed(connectEvent({ status: "Acknowledged", commandUuid })), landed);
+    recordMdmDeviceEvent(parsed(authenticateEvent()), new Date(landed.getTime() + 5_000));
+
+    expect(getMdmDevice(UDID)).toMatchObject({
+      enrolledBinding: bindingAt(EARLIER_ADDRESS),
+      bindingConfirmed: true,
+      renewalStatus: null,
+    });
+  });
+
+  it("confirms an assumed address when a replacement naming it lands", async () => {
+    firstHeardFromMidLife();
+    await renewDeviceIdentityIfDue(UDID, at(HOUR));
+    recordMdmDeviceEvent(parsed(authenticateEvent()), at(2 * HOUR));
+    expect(getMdmDevice(UDID)).toMatchObject({
+      enrolledBinding: bindingAt(ADDRESS),
+      bindingConfirmed: true,
+    });
+  });
+
+  it("becomes the configured one when the Mac enrolls again after the change", async () => {
+    setAddress(EARLIER_ADDRESS);
+    enroll();
+    changeAddress();
+
+    // The owner removes the profile and enrolls again. Whether or not the
+    // check-out reaches us, the new enrollment's profile named this address.
+    recordMdmDeviceEvent(parsed(authenticateEvent()), at(30 * DAY));
+    expect(getMdmDevice(UDID)).toMatchObject({
+      enrolledBinding: bindingAt(ADDRESS),
+      bindingConfirmed: true,
+    });
+
+    expect((await renewDeviceIdentityIfDue(UDID, at(30 * DAY + 46 * DAY))).action).toBe(
+      "renewal-queued",
+    );
+    expect(profileIn(enqueues()[0]!.body)).toContain(`<string>${ADDRESS}</string>`);
+    expect(profileIn(enqueues()[0]!.body)).not.toContain(EARLIER_HOST);
   });
 });
 

@@ -4,9 +4,10 @@
 //
 // A row is written only from NanoMDM's own webhook events, so it records what
 // the device actually did: when it last authenticated (the start of its current
-// identity certificate), when it last checked in, the serial it reported, and
-// the state of an identity renewal in flight. mdm-identity-renewal.server.ts
-// decides what to do with it; this module only reads and writes.
+// identity certificate), when it last checked in, the serial it reported, the
+// address it enrolled at, and the state of an identity renewal in flight.
+// mdm-identity-renewal.server.ts decides what to do with it; this module only
+// reads and writes.
 //
 // SECURITY: nothing secret lives here. No key, no push token, no SCEP
 // challenge and no raw check-in payload is stored.
@@ -21,8 +22,12 @@ export interface MdmDevice {
   serial: string | null;
   /** When the device last sent Authenticate (its current certificate's start). */
   identityIssuedAt: string | null;
-  /** Topic + URLs it enrolled against; null for a device first seen mid-life. */
+  /** Topic + URLs it enrolled against, or null when that is not known. */
   enrolledBinding: string | null;
+  /** True when `enrolledBinding` was recorded as the device enrolled. False
+   *  when it is what was configured the first time the device was heard from
+   *  mid-life: an assumption, not something the device showed. */
+  bindingConfirmed: boolean;
   lastCheckinAt: string;
   serialQueryAttempts: number;
   serialQueriedAt: string | null;
@@ -40,6 +45,7 @@ interface Row {
   serial: string | null;
   identity_issued_at: string | null;
   enrolled_binding: string | null;
+  binding_confirmed: number;
   last_checkin_at: string;
   serial_query_attempts: number;
   serial_queried_at: string | null;
@@ -51,8 +57,8 @@ interface Row {
   renewal_detail: string | null;
 }
 
-const COLUMNS = `udid, serial, identity_issued_at, enrolled_binding, last_checkin_at,
-  serial_query_attempts, serial_queried_at, renewal_status, renewal_command_uuid,
+const COLUMNS = `udid, serial, identity_issued_at, enrolled_binding, binding_confirmed,
+  last_checkin_at, serial_query_attempts, serial_queried_at, renewal_status, renewal_command_uuid,
   renewal_requested_at, renewal_pushed_at, renewal_attempts, renewal_detail`;
 
 function fromRow(r: Row): MdmDevice {
@@ -61,6 +67,7 @@ function fromRow(r: Row): MdmDevice {
     serial: r.serial,
     identityIssuedAt: r.identity_issued_at,
     enrolledBinding: r.enrolled_binding,
+    bindingConfirmed: r.binding_confirmed === 1 && r.enrolled_binding !== null,
     lastCheckinAt: r.last_checkin_at,
     serialQueryAttempts: r.serial_query_attempts,
     serialQueriedAt: r.serial_queried_at,
@@ -96,7 +103,9 @@ export function findMdmDevicesBySerial(serial: string, limit = 4): MdmDevice[] {
 /** The device sent Authenticate: it has just started using a new identity
  *  certificate (first enrollment, a re-enrollment, or a renewal landing).
  *  Whatever renewal was in flight is over, and the serial-query and retry
- *  budgets start again. `serial` null keeps a serial already on record. */
+ *  budgets start again. `serial` null keeps a serial already on record.
+ *  `binding` is the address the caller has worked out the device is enrolled
+ *  at; it replaces whatever was on record and counts as confirmed. */
 export function noteDeviceAuthenticated(
   udid: string,
   serial: string | null,
@@ -106,12 +115,14 @@ export function noteDeviceAuthenticated(
   consoleDb()
     .prepare(
       `INSERT INTO mdm_devices
-         (udid, serial, identity_issued_at, enrolled_binding, last_checkin_at)
-       VALUES (?, ?, ?, ?, ?)
+         (udid, serial, identity_issued_at, enrolled_binding, binding_confirmed,
+          last_checkin_at)
+       VALUES (?, ?, ?, ?, ?, ?)
        ON CONFLICT(udid) DO UPDATE SET
          serial = COALESCE(excluded.serial, mdm_devices.serial),
          identity_issued_at = excluded.identity_issued_at,
          enrolled_binding = excluded.enrolled_binding,
+         binding_confirmed = excluded.binding_confirmed,
          last_checkin_at = excluded.last_checkin_at,
          serial_query_attempts = 0,
          serial_queried_at = NULL,
@@ -122,21 +133,32 @@ export function noteDeviceAuthenticated(
          renewal_attempts = 0,
          renewal_detail = NULL`,
     )
-    .run(udid, serial, nowIso, binding, nowIso);
+    .run(udid, serial, nowIso, binding, binding ? 1 : 0, nowIso);
 }
 
 /** Any other accepted check-in. Creates the row for a device that enrolled
  *  before we kept this table (its certificate age is then unknown). `serial`
- *  is set only when this check-in carried one. */
-export function noteDeviceCheckin(udid: string, serial: string | null, nowIso: string): void {
+ *  is set only when this check-in carried one.
+ *
+ *  `assumedBinding` is the address to take the device as enrolled at when the
+ *  row has none, or null to leave that unknown. It never replaces an address
+ *  already on record, so the assumption is made once and then stands. */
+export function noteDeviceCheckin(
+  udid: string,
+  serial: string | null,
+  assumedBinding: string | null,
+  nowIso: string,
+): void {
   consoleDb()
     .prepare(
-      `INSERT INTO mdm_devices (udid, serial, last_checkin_at) VALUES (?, ?, ?)
+      `INSERT INTO mdm_devices (udid, serial, enrolled_binding, last_checkin_at)
+       VALUES (?, ?, ?, ?)
        ON CONFLICT(udid) DO UPDATE SET
          serial = COALESCE(excluded.serial, mdm_devices.serial),
+         enrolled_binding = COALESCE(mdm_devices.enrolled_binding, excluded.enrolled_binding),
          last_checkin_at = excluded.last_checkin_at`,
     )
-    .run(udid, serial, nowIso);
+    .run(udid, serial, assumedBinding, nowIso);
 }
 
 /** The device checked out (the owner removed the profile). */
