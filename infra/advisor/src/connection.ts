@@ -29,6 +29,7 @@ import type { AdvisorMessage, AttestationChallenge } from "./protocol.ts";
 import { validateFrame } from "./protocol.ts";
 import { CRASH_LOOP_THRESHOLD, ProviderRegistry } from "./registry.ts";
 import type { SessionManager } from "./sessions.ts";
+import { SHUTDOWN_CLOSE_REASON, SHUTDOWN_REFUSE_CODE, type ShutdownGate } from "./shutdown.ts";
 
 // Code-attestation survives brief reconnects. A machine's binary identity
 // doesn't change across a Railway-edge socket recycle (the frequent `1006`
@@ -121,6 +122,20 @@ export interface ConnectionConfig {
    *  to 2s — short enough that the socket recycles promptly once the last job
    *  completes, cheap enough to poll. */
   recycleDrainPollMs?: number;
+  /** Stop-signal state shared by every connection (see shutdown.ts). Once the
+   *  advisor has been told to stop, a `register` on this socket is refused
+   *  with a retryable close, and when the advisor starts letting go of the
+   *  fleet this connection gets the recycle's clean close — at once if the
+   *  machine has nothing in flight, otherwise at the first moment it goes idle
+   *  — so the provider rejoins on its graceful path rather than sitting on a
+   *  process that is going away. Unlike the recycle there is no forced close:
+   *  a machine that stays busy keeps its socket until the process exits.
+   *  Absent → no stop handling (tests); inert until a signal arrives. */
+  shutdown?: ShutdownGate;
+  /** Re-check cadence while a stopping advisor waits for this machine's
+   *  job(s) to end. Defaults to 500ms — tighter than the recycle's poll
+   *  because the whole stop runs on a budget of seconds. */
+  shutdownDrainPollMs?: number;
   /** APNs sender config for the code-identity challenge. Null/absent disables
    *  it: no challenges are sent and confidential eligibility is NOT gated on
    *  code-attestation (the pre-APNs behavior). Set exactly when the advisor has
@@ -165,6 +180,7 @@ export function handleConnection(
   let challengeResponseTimer: NodeJS.Timeout | null = null;
   let keepaliveTimer: NodeJS.Timeout | null = null;
   let recycleTimer: NodeJS.Timeout | null = null;
+  let shutdownTimer: NodeJS.Timeout | null = null;
 
   console.error(`[ws] open peer=${peer}`);
 
@@ -242,9 +258,9 @@ export function handleConnection(
     recycleTimer.unref();
   }
 
-  // Set when the ADVISOR is the one hanging up (recycle / replaced), so the
-  // close handler can tell its own housekeeping apart from a provider that
-  // genuinely dropped. The close REASON can't carry this: the provider tears
+  // Set when the ADVISOR is the one hanging up (recycle / replaced / stopping),
+  // so the close handler can tell its own housekeeping apart from a provider
+  // that genuinely dropped. The close REASON can't carry this: the provider tears
   // the TCP connection down rather than echoing our close frame, so the
   // `close` event lands as `1006`/`""` every single time in production — which
   // silently made the old `reason === "recycle"` test always false and had the
@@ -252,13 +268,37 @@ export function handleConnection(
   let advisorClosing: string | null = null;
 
   const close = (code = 1000, reason = "normal"): void => {
-    if (reason === "recycle" || reason === "replaced") advisorClosing = reason;
+    if (reason === "recycle" || reason === "replaced" || reason === SHUTDOWN_CLOSE_REASON) {
+      advisorClosing = reason;
+    }
     try {
       socket.close(code, reason);
     } catch {
       // ignore
     }
   };
+
+  // The advisor has been told to stop and is letting go of the fleet. Same
+  // rule as the recycle — never pull the rug out from under a job — but with
+  // no deadline of its own: the process's stop bound is the deadline, and a
+  // machine that is still busy then simply loses its socket with the process.
+  const closeForShutdownWhenIdle = (): void => {
+    shutdownTimer = null;
+    const inflight =
+      registeredDid && registeredMachineId
+        ? sessions.inflightFor(registeredDid, registeredMachineId)
+        : 0;
+    if (inflight > 0) {
+      shutdownTimer = setTimeout(closeForShutdownWhenIdle, config.shutdownDrainPollMs ?? 500);
+      shutdownTimer.unref();
+      return;
+    }
+    console.error(
+      `[ws] advisor stopping — closing idle connection peer=${peer} did=${registeredDid ?? "?"} machine=${registeredMachineId ?? "?"}`,
+    );
+    close(1000, SHUTDOWN_CLOSE_REASON);
+  };
+  const unsubscribeShutdown = config.shutdown?.onDrain(closeForShutdownWhenIdle);
 
   const send = (msg: AdvisorMessage): void => {
     socket.send(JSON.stringify(msg));
@@ -429,6 +469,16 @@ export function handleConnection(
   const onMessage = async (msg: AdvisorMessage): Promise<void> => {
     switch (msg.type) {
       case "register": {
+        // A stopping advisor takes no new registrations: the machine would
+        // only be handed back in a moment. Refuse with a retryable close so
+        // the provider rejoins shortly, by which time new connections are
+        // being routed to the replacement instance.
+        if (config.shutdown?.stopping) {
+          console.error(
+            `[ws] advisor stopping — refusing register did=${msg.provider_did} peer=${peer}`,
+          );
+          return close(SHUTDOWN_REFUSE_CODE, SHUTDOWN_CLOSE_REASON);
+        }
         // C1: DID-bound registration. Verify the frame's service-auth JWT and
         // require the authenticated DID to equal `provider_did` before touching
         // the registry — otherwise a client could register as any provider and
@@ -834,6 +884,8 @@ export function handleConnection(
     if (challengeTimer) clearInterval(challengeTimer);
     if (keepaliveTimer) clearInterval(keepaliveTimer);
     if (recycleTimer) clearTimeout(recycleTimer);
+    if (shutdownTimer) clearTimeout(shutdownTimer);
+    unsubscribeShutdown?.();
     clearResponseTimer();
     // H6a: only evict the entry if THIS socket still owns it. When a machine
     // reconnects, its new socket's `upsert` REPLACES the entry (and closes this
