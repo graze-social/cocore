@@ -397,3 +397,164 @@ it's copy-pasteable straight into an issue / a model. Codes:
 The classifier is `AttestationDiagnostic` in
 `provider-shell/Sources/CoCoreShell/SecureModeWizard.swift` (pure value type —
 the code/summary mapping lives there).
+
+## Device identity certificate renewal
+
+### Why it is needed
+
+At enrollment the Mac gets an identity certificate from step-ca's SCEP
+provisioner and signs every NanoMDM check-in with it. NanoMDM checks that
+certificate's validity dates on each request. Once it expires, every check-in is
+refused, so no command reaches the Mac again: not an attestation request, and
+not a replacement certificate either. The Mac still reports itself enrolled, and
+the only way back is for the owner to remove the profile and enroll again. The
+Apple attestation has its own expiry and can only be refreshed over a working
+check-in, so a Mac in this state falls back to self-attested.
+
+The certificate therefore has to be replaced **while the old one still works**.
+
+### What the console does
+
+It sends the enrollment profile again, over MDM, as an `InstallProfile` command
+(`buildIdentityRenewalProfile` in
+`packages/console/src/lib/mdm-coordinator.server.ts`; the decision logic is in
+`mdm-identity-renewal.server.ts`). macOS treats a profile with the same
+top-level `PayloadIdentifier` as a replacement. Because it carries a SCEP
+payload, the Mac creates a new key, enrolls it with the CA, and starts check-in
+again with `Authenticate`, which is where NanoMDM records the new certificate.
+The owner is not asked anything.
+
+macOS rejects a replacement whose MDM payload has a different `Topic`,
+`ServerURL` or `CheckInURL`, an added access right, or a changed per-user
+capability. The replacement comes from the same renderer as the original, and
+the console records the topic and URLs each device enrolled against
+(`enrolled_binding`). That record is written once and never refreshed from
+configuration, because the configured address may change while devices stay
+enrolled at the one they were given:
+
+- A device that sends `Authenticate` has just installed a profile this console
+  rendered, so it is recorded at the configured address
+  (`binding_confirmed = 1`). The `Authenticate` that follows a replacement
+  keeps the address already on the row.
+- A device first heard from through an ordinary check-in is recorded at the
+  address configured at that moment, as an assumption
+  (`binding_confirmed = 0`). If `COCORE_MDM_FORMER_HOSTS` names any host other
+  than the current one, no assumption is made and the address stays empty.
+
+A replacement goes only to a device whose recorded address equals the
+configured one. These are skipped, with nothing sent to them at all:
+
+- a device recorded at a different `Topic`, `ServerURL` or `CheckInURL`;
+- a device with no address on record;
+- a device whose address was only assumed, once `COCORE_MDM_FORMER_HOSTS`
+  names a former host.
+
+A skipped device keeps working until its certificate expires and then has to
+enroll again (`COCORE_MDM_FORMER_HOSTS` is also how the app tells its owner).
+So if the address is ever going to change, set `COCORE_MDM_FORMER_HOSTS` in the
+same change as `COCORE_MDM_SERVER_URL`, and expect devices enrolled at the
+earlier address to need re-enrolling: a replacement cannot move a device to
+another address. To list the devices renewal will not touch, compare
+`enrolled_binding` in `mdm_devices` with the current topic and URLs.
+
+The replacement leaves out the ACME attestation payload. Nothing reads the
+identity it creates, and a profile installs all-or-nothing.
+
+To know what is due, the console keeps one row per enrolled device in its
+SQLite table `mdm_devices`, written only from NanoMDM's webhook events: the
+serial the device reported, when it last authenticated (the start of its
+current certificate), when it last checked in, and the state of a renewal in
+flight. This bookkeeping is always on. There is no scheduler; a device is
+looked at when it checks in, when its agent reads its attestation chain (about
+daily), and when its agent requests an attestation.
+
+### Turning it on
+
+Renewal is **off** unless this is set on the console:
+
+| Variable                               | Meaning                                                                                                 |
+| -------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| `COCORE_MDM_IDENTITY_RENEW_AFTER_DAYS` | Replace a device's certificate once it is this many days old. Unset or `0` = never.                     |
+| `COCORE_MDM_IDENTITY_RENEW_ONLY`       | Optional. Comma-separated serials. When set, only these devices get a replacement profile. For a trial. |
+
+It also needs what the attestation flow already needs: the Secure Mode env
+(Step 3), `COCORE_NANOMDM_URL` + `COCORE_NANOMDM_API_KEY`, and NanoMDM's
+`-webhook-url` pointing at the console with `COCORE_NANOMDM_WEBHOOK_KEY`.
+
+Choose a day count well inside the certificate's lifetime; about half leaves
+room for a Mac that is switched off for weeks. The lifetime itself is the SCEP
+provisioner's `claims` in step-ca (`defaultTLSCertDuration` /
+`maxTLSCertDuration`). A longer lifetime only applies to certificates issued
+after the change.
+
+A device that enrolled before the console kept this table becomes known at its
+next check-in, and is taken to have enrolled at the address configured then
+(see above for when that assumption is not made). Its certificate's age is
+unknown, so with renewal on it is renewed straight away, after one read-only
+`DeviceInformation` query for its serial (the profile is keyed by serial, and
+only the device's own answer is used). That query is sent to any such device
+once renewal is on, whether or not it is in `COCORE_MDM_IDENTITY_RENEW_ONLY`.
+
+### Try it on one Mac first
+
+This path has unit tests but has **not yet been run against a real device**.
+Treat the first run as the test, on a Mac you can re-enroll by hand:
+
+1. Set `COCORE_MDM_IDENTITY_RENEW_ONLY=<that Mac's serial>` and
+   `COCORE_MDM_IDENTITY_RENEW_AFTER_DAYS` to the value you intend to keep.
+2. Get the Mac to check in (a NanoMDM push to its id, or wait for its agent).
+3. In the console log, in order: `[mdm] identity renewal queued: serial=…`, then
+   `[mdm] device authenticated: serial=… (identity renewal confirmed)`. The
+   second line is the one that matters: it means the Mac came back with its new
+   certificate and NanoMDM accepted it.
+4. On the Mac: `profiles status -type enrollment` still reports it enrolled and
+   user approved; the profile is still listed in System Settings ▸ Device
+   Management, can still be removed by the owner, and its identity certificate
+   shows a new expiry date.
+5. Confirm a later check-in works, e.g. an attestation request is answered.
+6. Remove `COCORE_MDM_IDENTITY_RENEW_ONLY`.
+
+If step 3 shows `queued` and then `identity renewal acknowledged` but never
+`device authenticated`, the Mac took the profile without authenticating again.
+If its check-ins have stopped, turn renewal off and re-enroll that Mac by
+hand. If it goes on checking in, it kept its old certificate: the console does
+not count that as a renewal (see below), and renewal is not doing its job on
+that Mac.
+
+### When it does not go through
+
+`renewal_status`, `renewal_status_at` and `renewal_detail` in `mdm_devices`
+hold the last outcome. A renewal is over only when the device sends
+`Authenticate`, which clears all three.
+
+- **The device refused the profile** (`[mdm] identity renewal refused by the
+device: …`, with the device's own error text; status `error`). macOS keeps the
+  old configuration when a replacement fails. The console tries again a day
+  after each refusal. After three it drops to one try a week, and only for a
+  device that has checked in since. It does not stop: a device left alone is
+  certain to be locked out when its certificate expires.
+- **Acknowledged, but no `Authenticate` followed** (status `acknowledged`, with
+  `renewal_status_at` more than a few minutes old). The acknowledgement alone
+  is not taken as a new certificate, so the certificate's recorded age does not
+  change. After 15 minutes it counts as a failed try and is retried on the same
+  schedule as a refusal, with `[mdm] identity renewal acknowledged earlier but
+the device never authenticated …` in the log.
+- **The command could not be queued** (`[mdm] identity renewal could not be
+queued: …`; NanoMDM unreachable or refusing). Tried again a day later, as
+  often as it takes. This does not count against the device.
+- **Queued but never collected.** The command waits in NanoMDM's queue; the
+  console pushes again at most every six hours when it hears about the device,
+  and queues a fresh command after a week, three in all.
+- **An owner enrolled again while a replacement was in flight, and the
+  check-out was lost.** The `Authenticate` is read as that replacement landing,
+  so the row keeps the address it had. If the configured address changed in
+  between, the device is skipped until it next enrolls. Its row shows an
+  `enrolled_binding` different from the current one although it has just
+  authenticated. This errs toward sending nothing.
+- **The certificate already expired.** Nothing here can reach that Mac. Its
+  owner has to remove the profile and enroll again.
+
+A device that authenticates (a renewal landing, or a re-enrollment) has its
+command queue emptied by NanoMDM. The console therefore lets the next
+attestation request for that serial queue a new command at once instead of
+treating it as a repeat.

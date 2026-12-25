@@ -61,6 +61,12 @@
 //   COCORE_MDM_CHAIN_INGEST_KEY Bearer secret step-ca's attestation
 //                              webhook presents to POST captured chains.
 //   COCORE_MDM_SIGNING_CERT_PEM / _KEY_PEM  CMS-sign the profile (TODO).
+//   COCORE_MDM_IDENTITY_RENEW_AFTER_DAYS  Optional. Replace a device's
+//                              identity certificate once it is this many
+//                              days old. Unset or 0 = never (the default).
+//                              See mdm-identity-renewal.server.ts.
+//   COCORE_MDM_IDENTITY_RENEW_ONLY  Optional. Comma-separated serials; when
+//                              set, only these devices are renewed.
 
 import { parseExtensions } from "@cocore/sdk/mda";
 import { createHash, timingSafeEqual } from "node:crypto";
@@ -284,6 +290,17 @@ export function attestationIsBundled(): boolean {
   return Boolean(env("COCORE_MDM_ACME_URL"));
 }
 
+/** The three MDM payload values macOS refuses to see change when an installed
+ *  enrollment profile is replaced: the push topic, the ServerURL and the
+ *  CheckInURL. Recorded per device when it authenticates and compared before a
+ *  replacement is sent. Null when Secure Mode isn't configured. */
+export function enrollmentBinding(): string | null {
+  const cfg = secureMdmConfig();
+  if (!cfg.ok) return null;
+  const c = cfg.config;
+  return `${c.topic} ${c.mdmServerUrl} ${c.checkInUrl}`;
+}
+
 // ---------------------------------------------------------------------------
 // enroll-profile — mint a per-device SCEP+MDM(+ACME) .mobileconfig.
 // ---------------------------------------------------------------------------
@@ -412,19 +429,17 @@ function acmeAttestPayload(acmeUrl: string, serial: string, uuid: string): strin
     </dict>`;
 }
 
-/** Build a per-device enrollment .mobileconfig for {serial, udid}, or
- *  null when the Secure Mode backend isn't configured (route → 503).
- *
- *  CMS signing is the remaining ops seam (TODO below); today we return
- *  the templated profile unsigned (it installs with the standard
- *  "unverified profile" review prompt). */
-export function buildEnrollmentProfile(serial: string, udid: string): EnrollProfileResult | null {
-  const cfg = secureMdmConfig();
-  if (!cfg.ok) return null;
-  const c = cfg.config;
-  void udid; // reserved for future per-UDID templating; serial drives everything today.
-
-  const enrollmentId = crypto.randomUUID();
+/** Render the enrollment profile for `serial`. One renderer for both the
+ *  profile an owner installs and the one sent later to replace it, so the two
+ *  cannot drift: macOS only treats the second as a replacement when the
+ *  top-level PayloadIdentifier is the same, and rejects it when the MDM
+ *  payload's topic, URLs, access rights or capabilities differ. */
+function renderEnrollmentProfile(
+  c: SecureMdmConfig,
+  serial: string,
+  profileUuid: string,
+  opts: { attest: boolean },
+): string {
   const identityUuid = crypto.randomUUID().toUpperCase();
 
   const payloads: string[] = [];
@@ -436,10 +451,10 @@ export function buildEnrollmentProfile(serial: string, udid: string): EnrollProf
     );
   payloads.push(scepIdentityPayload(c, serial, identityUuid));
   payloads.push(mdmPayload(c, serial, crypto.randomUUID().toUpperCase(), identityUuid));
-  if (c.acmeUrl)
+  if (opts.attest && c.acmeUrl)
     payloads.push(acmeAttestPayload(c.acmeUrl, serial, crypto.randomUUID().toUpperCase()));
 
-  const profile = `<?xml version="1.0" encoding="UTF-8"?>
+  return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
@@ -454,7 +469,7 @@ export function buildEnrollmentProfile(serial: string, udid: string): EnrollProf
   <key>PayloadType</key>
   <string>Configuration</string>
   <key>PayloadUUID</key>
-  <string>${enrollmentId.toUpperCase()}</string>
+  <string>${profileUuid}</string>
   <key>PayloadVersion</key>
   <integer>1</integer>
   <key>PayloadContent</key>
@@ -464,6 +479,23 @@ ${payloads.join("\n")}
 </dict>
 </plist>
 `;
+}
+
+/** Build a per-device enrollment .mobileconfig for {serial, udid}, or
+ *  null when the Secure Mode backend isn't configured (route → 503).
+ *
+ *  CMS signing is the remaining ops seam (TODO below); today we return
+ *  the templated profile unsigned (it installs with the standard
+ *  "unverified profile" review prompt). */
+export function buildEnrollmentProfile(serial: string, udid: string): EnrollProfileResult | null {
+  const cfg = secureMdmConfig();
+  if (!cfg.ok) return null;
+  void udid; // reserved for future per-UDID templating; serial drives everything today.
+
+  const enrollmentId = crypto.randomUUID();
+  const profile = renderEnrollmentProfile(cfg.config, serial, enrollmentId.toUpperCase(), {
+    attest: true,
+  });
 
   // TODO(ops): when COCORE_MDM_SIGNING_CERT_PEM + _KEY_PEM are set,
   // CMS-sign the profile so it installs without the "unverified profile"
@@ -471,6 +503,28 @@ ${payloads.join("\n")}
   const signed = false;
 
   return { profile, signed, enrollmentId };
+}
+
+/** Build the profile that REPLACES a device's installed enrollment profile to
+ *  give it a new identity certificate, or null when Secure Mode isn't
+ *  configured. Sent to the device as an InstallProfile command while its
+ *  current certificate still works (mdm-identity-renewal.server.ts).
+ *
+ *  Same top-level identifier and the same MDM payload as the enrollment
+ *  profile, with a fresh SCEP payload: on a replacement macOS generates a new
+ *  key, enrolls it with the CA, and starts check-in again with Authenticate,
+ *  which is where NanoMDM learns the new certificate.
+ *
+ *  The ACME attestation payload is left out. Nothing reads the identity it
+ *  creates (the attestation the agent publishes comes from the
+ *  DeviceInformation flow below), and a profile installs all-or-nothing, so
+ *  keeping it would let a second CA exchange fail the renewal. */
+export function buildIdentityRenewalProfile(serial: string): string | null {
+  const cfg = secureMdmConfig();
+  if (!cfg.ok) return null;
+  return renderEnrollmentProfile(cfg.config, serial, crypto.randomUUID().toUpperCase(), {
+    attest: false,
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -541,7 +595,7 @@ const NOT_YET_ENROLLED_DETAIL =
   "flow re-requests until it does.";
 
 /** Wrap a mobileconfig in NanoMDM's InstallProfile command plist. */
-function buildInstallProfileCommand(commandUuid: string, profile: string): string {
+export function buildInstallProfileCommand(commandUuid: string, profile: string): string {
   const payloadB64 = Buffer.from(profile, "utf8").toString("base64");
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -1067,7 +1121,7 @@ function extractDevicePropertiesAttestation(plistXml: string): string[] | null {
   return datas.length > 0 ? datas : null;
 }
 
-function extractSerialFromPlist(plistXml: string): string | null {
+export function extractSerialFromPlist(plistXml: string): string | null {
   const m = plistXml.match(/<key>\s*SerialNumber\s*<\/key>\s*<string>([^<]+)<\/string>/i);
   return m ? m[1]!.trim() : null;
 }

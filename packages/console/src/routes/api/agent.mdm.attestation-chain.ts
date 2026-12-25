@@ -28,6 +28,7 @@ import {
   isValidSerial,
   mdmJson,
 } from "@/lib/mdm-coordinator.server.ts";
+import { renewIdentityInBackground } from "@/lib/mdm-identity-renewal.server.ts";
 
 // We STORE the chain as base64 DER (the ingest contract below), but the agent's
 // reader runs every entry through a PEM block parser — so a base64-DER entry
@@ -53,6 +54,11 @@ export const Route = createFileRoute("/api/agent/mdm/attestation-chain")({
         if (!isValidSerial(serial)) {
           return mdmJson({ error: "serial query param required (8–24 alphanumeric chars)" }, 400);
         }
+
+        // An agent makes this read about once a day, which makes it the
+        // regular moment to check whether this Mac's device-management
+        // certificate is due for replacement. Runs after we answer.
+        renewIdentityInBackground({ serial });
 
         const result = await fetchAttestationChain(serial);
         const status = result.status === "error" ? 502 : 200;

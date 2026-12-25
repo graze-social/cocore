@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { mdmHostOf, mdmPolicyHosts } from "./mdm-policy-hosts.ts";
+import { formerMdmAddressDeclared, mdmHostOf, mdmPolicyHosts } from "./mdm-policy-hosts.ts";
 
 describe("mdmHostOf", () => {
   it("takes the hostname of a URL and nothing else", () => {
@@ -117,5 +117,54 @@ describe("mdmPolicyHosts", () => {
   it("caps an absurdly long former-host list", () => {
     const many = Array.from({ length: 100 }, (_, i) => `old-${i}.example.test`).join(",");
     expect(mdmPolicyHosts({ COCORE_MDM_FORMER_HOSTS: many }).mdmFormerHosts).toHaveLength(32);
+  });
+});
+
+// Certificate renewal reads the same setting, and has to fail the other way:
+// if the list might name an older address, it does.
+describe("formerMdmAddressDeclared", () => {
+  const server = { COCORE_MDM_SERVER_URL: "https://mdm.example.test/mdm" };
+
+  it("is false when the list is unset, empty or only separators", () => {
+    expect(formerMdmAddressDeclared({})).toBe(false);
+    expect(formerMdmAddressDeclared(server)).toBe(false);
+    expect(formerMdmAddressDeclared({ ...server, COCORE_MDM_FORMER_HOSTS: "" })).toBe(false);
+    expect(formerMdmAddressDeclared({ ...server, COCORE_MDM_FORMER_HOSTS: " , ,, " })).toBe(false);
+  });
+
+  it("is true when the list names another host, as a hostname or a URL", () => {
+    for (const list of [
+      "old.example.test",
+      "https://old.example.test/mdm",
+      " mdm.example.test , old.example.test ",
+    ]) {
+      expect(formerMdmAddressDeclared({ ...server, COCORE_MDM_FORMER_HOSTS: list }), list).toBe(
+        true,
+      );
+    }
+  });
+
+  it("is false when the list names nothing but the current host", () => {
+    for (const list of [
+      "mdm.example.test",
+      "MDM.Example.TEST.",
+      "https://mdm.example.test:8443/x",
+    ]) {
+      expect(formerMdmAddressDeclared({ ...server, COCORE_MDM_FORMER_HOSTS: list }), list).toBe(
+        false,
+      );
+    }
+  });
+
+  it("counts an entry it cannot read, where the published list would drop it", () => {
+    for (const list of ["not a host", "https://to,ken@old.example.test", "bad_host.example.test"]) {
+      const env = { ...server, COCORE_MDM_FORMER_HOSTS: list };
+      expect(mdmPolicyHosts(env).mdmFormerHosts, list).toEqual([]);
+      expect(formerMdmAddressDeclared(env), list).toBe(true);
+    }
+  });
+
+  it("is true for any entry when the current address is not set", () => {
+    expect(formerMdmAddressDeclared({ COCORE_MDM_FORMER_HOSTS: "mdm.example.test" })).toBe(true);
   });
 });

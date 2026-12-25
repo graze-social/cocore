@@ -86,3 +86,26 @@ export function mdmPolicyHosts(
   }
   return { mdmHost, mdmFormerHosts: [...former].slice(0, MAX_FORMER_HOSTS) };
 }
+
+/**
+ * Whether the settings say the management address was ever a different one.
+ *
+ * Certificate renewal asks this before it takes a Mac's enrollment address on
+ * trust (mdm-identity-renewal.server.ts). A replacement profile must name the
+ * address the Mac enrolled at, so a wrong "no" here can send a Mac a profile
+ * naming an address it never used.
+ *
+ * It therefore fails the other way from the published list above. There, an
+ * entry that cannot be read is dropped and the app shows no prompt. Here it
+ * counts as a former address. Only a list that is empty, or names nothing but
+ * the current host, is a "no".
+ */
+export function formerMdmAddressDeclared(
+  env: Record<string, string | undefined> = process.env,
+): boolean {
+  const mdmHost = mdmHostOf(env["COCORE_MDM_SERVER_URL"]);
+  return (env["COCORE_MDM_FORMER_HOSTS"] ?? "")
+    .split(",")
+    .map((entry) => entry.trim())
+    .some((entry) => entry.length > 0 && (mdmHost === null || mdmHostOf(entry) !== mdmHost));
+}
