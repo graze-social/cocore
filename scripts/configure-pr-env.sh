@@ -13,6 +13,8 @@
 #
 # It also REMOVES the exchange's own credentials from the clone (see "exchange
 # credentials" below): a preview must never be able to act as the exchange.
+# And it removes the advisor's signing credentials (see "advisor credentials"),
+# so a preview's advisor cannot countersign as the brokerage it was cloned from.
 #
 # Usage:
 #   ./scripts/configure-pr-env.sh <pr-number>
@@ -34,6 +36,7 @@ ENV="cocore-pr-$PR"
 # Railway dashboard service names (CLI `--service` is case-sensitive).
 CLIENT_SERVICE="${RAILWAY_CLIENT_SERVICE:-Client}"
 SERVICES_SERVICE="${RAILWAY_SERVICES_SERVICE:-AppView}"
+ADVISOR_SERVICE="${RAILWAY_ADVISOR_SERVICE:-Advisor}"
 
 CONSOLE_URL="https://client-$ENV.up.railway.app"
 ADVISOR_URL="https://advisor-$ENV.up.railway.app" # HTTP base (server-side /providers, /jobs)
@@ -102,6 +105,63 @@ if [[ "$SCRUBBED" == "1" ]]; then
       exit 1
     fi
   done
+fi
+
+# Advisor credentials. The clone's advisor also starts with what the original's
+# advisor holds: the brokerage signing key and the push-notification signing
+# key. With the first, and the advisor DID the clone inherits along with it, a
+# preview's advisor countersigns every dispatch as the brokerage it was cloned
+# from, and a verifier that trusts that brokerage accepts the result. A preview
+# runs a pull request's code, so it must hold neither. Delete both on every
+# run, then redeploy the advisor so the running process stops holding them.
+#
+# Without them a preview's advisor runs as it does with neither configured: it
+# attaches no countersignature and sends no code-identity challenge, so work
+# brokered through a preview is best-effort only.
+#
+# Fails closed, like the exchange credentials above: a list that cannot be
+# read, a delete that does not take, or a redeploy that does not start is an
+# error, not a warning.
+ADVISOR_CREDENTIALS=(
+  COCORE_BROKERAGE_SIGNING_KEY_PEM
+  APNS_AUTH_KEY
+)
+
+# Names (never values) of the non-empty variables on the advisor service.
+advisor_var_names() {
+  railway variables --project "$PROJECT" --service "$ADVISOR_SERVICE" --environment "$ENV" --json \
+    | python3 -c "import sys,json
+for k, v in json.load(sys.stdin).items():
+    if v: print(k)"
+}
+
+ADVISOR_NAMES="$(advisor_var_names)" || {
+  echo "ERROR: could not list $ADVISOR_SERVICE variables in $ENV; not continuing with advisor credentials possibly in place" >&2
+  exit 1
+}
+ADVISOR_SCRUBBED=0
+for key in "${ADVISOR_CREDENTIALS[@]}"; do
+  if grep -qx "$key" <<<"$ADVISOR_NAMES"; then
+    railway variable delete "$key" --project "$PROJECT" --service "$ADVISOR_SERVICE" --environment "$ENV" >/dev/null
+    note "removed $key from $ADVISOR_SERVICE"
+    ADVISOR_SCRUBBED=1
+  fi
+done
+if [[ "$ADVISOR_SCRUBBED" == "1" ]]; then
+  ADVISOR_NAMES="$(advisor_var_names)" || { echo "ERROR: could not re-list $ADVISOR_SERVICE variables in $ENV" >&2; exit 1; }
+  for key in "${ADVISOR_CREDENTIALS[@]}"; do
+    if grep -qx "$key" <<<"$ADVISOR_NAMES"; then
+      echo "ERROR: $key is still set on $ADVISOR_SERVICE in $ENV after delete" >&2
+      exit 1
+    fi
+  done
+  # Not left to the redeploys at the end: those are skipped for an environment
+  # that is already configured, and they do not cover the advisor.
+  railway redeploy --project "$PROJECT" --service "$ADVISOR_SERVICE" --environment "$ENV" --yes >/dev/null || {
+    echo "ERROR: $ADVISOR_SERVICE redeploy failed in $ENV; its running process still holds the removed credentials" >&2
+    exit 1
+  }
+  note "$ADVISOR_SERVICE redeploying without them"
 fi
 
 # Idempotency guard: if AppView already targets its own DID, this env is
