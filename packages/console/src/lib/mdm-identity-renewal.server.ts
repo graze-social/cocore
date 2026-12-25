@@ -90,7 +90,7 @@ function env(name: string): string | undefined {
 // NanoMDM webhook events → what a device did.
 // ---------------------------------------------------------------------------
 
-export type MdmDeviceEventKind = "authenticate" | "token-update" | "connect" | "checkout";
+type MdmDeviceEventKind = "authenticate" | "token-update" | "connect" | "checkout";
 
 export interface MdmDeviceEvent {
   kind: MdmDeviceEventKind;

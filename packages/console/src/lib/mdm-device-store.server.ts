@@ -13,7 +13,7 @@
 
 import { consoleDb } from "@/lib/console-db.server.ts";
 
-export type RenewalStatus = "queued" | "error";
+type RenewalStatus = "queued" | "error";
 
 export interface MdmDevice {
   udid: string;
