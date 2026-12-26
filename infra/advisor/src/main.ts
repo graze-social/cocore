@@ -29,6 +29,7 @@ import { WebSocketServer } from "ws";
 
 import { makeRuntime, record } from "@cocore/o11y";
 import { bearer, err, jsonBody, makeNodeHandler, ok } from "@cocore/o11y/http";
+import { applyKeepAliveTimeout, keepAliveTimeoutFromEnv } from "@cocore/o11y/keep-alive";
 
 import { loadApnsConfig } from "./apns.ts";
 import { brokerageDidDocument, loadBrokerageAuthority } from "./brokerage.ts";
@@ -275,6 +276,14 @@ const SHUTDOWN_DRAIN_DELAY_MS = CONFIG.shutdownDrainDelayMs;
  *  the platform's stop allowance, or the process is killed before it gets
  *  here. */
 const SHUTDOWN_TIMEOUT_MS = CONFIG.shutdownTimeoutMs;
+/** How long the HTTP listener holds an idle keep-alive connection, for a
+ *  deployment behind a proxy that reuses its connections for longer than
+ *  Node's 5 seconds (see @cocore/o11y/keep-alive). Unset keeps Node's
+ *  default. Read here so a malformed value stops the start; it goes through
+ *  the shared reader, not CONFIG, so every service parses the one setting the
+ *  same way. Provider WebSockets and `/jobs` streams are not idle connections
+ *  and are not affected. */
+const HTTP_KEEP_ALIVE_MS = keepAliveTimeoutFromEnv();
 /** How many recent jobs the time-to-first-token window keeps. Matches the
  *  "last 100 jobs" the console headline advertises. */
 const TTFT_WINDOW_SAMPLES = CONFIG.ttftWindowSamples;
@@ -659,6 +668,7 @@ async function main(): Promise<void> {
   // is a long-poll/stream-heavy service, not a public form handler, and
   // the WS keepalive + idle handling above is what bounds dead sockets.
   http.requestTimeout = 0;
+  applyKeepAliveTimeout(http, HTTP_KEEP_ALIVE_MS);
 
   // --- WebSocket /v1/agent --------------------------------------
   // `perMessageDeflate: false`: compression is useless on our frames
@@ -836,6 +846,9 @@ async function main(): Promise<void> {
   console.error(
     `[advisor] graceful stop ON drain-delay=${SHUTDOWN_DRAIN_DELAY_MS}ms timeout=${SHUTDOWN_TIMEOUT_MS}ms`,
   );
+  if (HTTP_KEEP_ALIVE_MS !== undefined) {
+    console.error(`[advisor] http idle connections held for ${HTTP_KEEP_ALIVE_MS}ms`);
+  }
 
   await new Promise<void>((r) => http.listen(PORT, r));
   // Log the port the OS actually bound (PORT=0 asks for an ephemeral one —

@@ -254,6 +254,16 @@ route it through the public edge (slower + subject to edge connection churn).
   `.railway.app` in [packages/console/vite.config.ts](../packages/console/vite.config.ts).
   Add more hosts via the `CONSOLE_ALLOWED_HOSTS` env var
   (comma-separated) without touching the config.
+- **Idle connections behind a proxy** — Node ends an idle keep-alive
+  connection after 5 seconds. A proxy that keeps its own connections to a
+  service open for longer can reuse one just as Node is ending it; the
+  request on it is lost and the proxy answers 502. Where a deployment sits
+  behind such a proxy, set `COCORE_HTTP_KEEP_ALIVE_TIMEOUT_MS` on `services`,
+  `advisor` and `console` to more than the proxy's idle timeout, in
+  milliseconds (`65000` for a proxy that holds idle connections for a
+  minute). It applies to every HTTP listener of the process. Unset, nothing
+  changes. A value that is not a whole number of milliseconds stops the
+  service at start; it is never ignored.
 - **Lockfile drift** — the Dockerfiles run `aube install --frozen-lockfile`.
   If `aube install` locally produces a non-trivial diff to
   `pnpm-lock.yaml`, the deploy will fail with `lockfile is out of date
