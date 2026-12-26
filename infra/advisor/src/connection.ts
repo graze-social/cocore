@@ -527,6 +527,34 @@ export function handleConnection(
     return entry;
   };
 
+  // A JOB WAITING TO BE RESUMED. When a connection goes with a job on it, the
+  // job is parked for a short grace, and only the process that was running it
+  // can pick it up: it registers again, then presents the job's token. Held
+  // back by the rule above it would miss that grace and the job would be
+  // lost. Its registration looks exactly like its sibling's, so while the
+  // machine has a job parked the rule gives way on both sides:
+  //
+  //   - a registration that is already waiting is not let into the free slot.
+  //     The process coming back for its job finds the machine free, registers
+  //     at once and resumes; the waiting one then waits behind it.
+  //   - a new registration is not held behind a connected agent. It replaces
+  //     it, as every registration did before this rule, so a process whose
+  //     sibling got in first still gets back in time.
+  //
+  // Both end when the job is resumed or its grace runs out. The second never
+  // lets a registration that did not prove its account past an agent that
+  // did: that one is held as usual.
+  const jobParked = (reg: Register, machineId: string): boolean =>
+    sessions.awaitingResumeFor(reg.provider_did, machineId) > 0;
+
+  const mayBeBackForItsJob = (
+    reg: Register,
+    machineId: string,
+    authenticated: boolean,
+    connected: ProviderEntry,
+  ): boolean =>
+    (authenticated || !connected.registrationAuthenticated) && jobParked(reg, machineId);
+
   // Set once this socket's registration has been turned away, so frames it
   // queued while it waited (its heartbeats, mostly) are dropped instead of
   // each being logged as arriving "before register".
@@ -560,12 +588,17 @@ export function handleConnection(
         close(SHUTDOWN_REFUSE_CODE, SHUTDOWN_CLOSE_REASON);
         return true;
       }
+      // The free slot belongs first to the process coming back for its job.
+      if (jobParked(reg, machineId)) continue;
       if (!connectedAgent(reg, machineId, authenticated)) {
         console.error(`[ws] second agent admitted ${who}; the connected one left`);
         return false;
       }
     }
-    console.error(`[ws] second agent turned away ${who}; the connected one is still serving`);
+    const why = connectedAgent(reg, machineId, authenticated)
+      ? "the connected one is still serving"
+      : "a job on this machine is waiting for its agent to come back";
+    console.error(`[ws] second agent turned away ${who}; ${why}`);
     close(SECOND_AGENT_CLOSE_CODE, SECOND_AGENT_CLOSE_REASON);
     return true;
   };
@@ -643,6 +676,7 @@ export function handleConnection(
         const connected = connectedAgent(msg, incomingMachineId, registrationAuthenticated);
         if (
           connected &&
+          !mayBeBackForItsJob(msg, incomingMachineId, registrationAuthenticated, connected) &&
           (await turnedAwayAsSecondAgent(
             msg,
             incomingMachineId,

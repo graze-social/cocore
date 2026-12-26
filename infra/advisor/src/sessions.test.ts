@@ -243,6 +243,33 @@ test("repeated detach does not restart the grace timer", () => {
   expect(expired).toEqual(["m"]);
 });
 
+test("awaitingResumeFor counts a machine's parked sessions until each is resumed or expires", () => {
+  const sm = new SessionManager({ idleTimeoutMs: 60_000, resumeGraceMs: 1_000 });
+  sm.open("one", "did:plc:p", "m", "did:plc:r", asRes(fakeRes()), undefined, "tok-one");
+  sm.open("two", "did:plc:p", "m", "did:plc:r", asRes(fakeRes()), undefined, "tok-two");
+  sm.open("legacy", "did:plc:p", "m", "did:plc:r", asRes(fakeRes()));
+  sm.open("other", "did:plc:p", "m-other", "did:plc:r", asRes(fakeRes()), undefined, "tok-o");
+  sm.open("else", "did:plc:q", "m", "did:plc:r", asRes(fakeRes()), undefined, "tok-e");
+  // Running sessions are not parked, however many the machine has.
+  expect(sm.awaitingResumeFor("did:plc:p", "m")).toBe(0);
+
+  // The legacy session is closed outright; only the two resumable ones park.
+  expect(sm.detachForMachine("did:plc:p", "m")).toEqual({ detached: 2, closed: 1 });
+  expect(sm.awaitingResumeFor("did:plc:p", "m")).toBe(2);
+  // Another machine of the account, and the same machine id under another
+  // account, are not counted.
+  expect(sm.awaitingResumeFor("did:plc:p", "m-other")).toBe(0);
+  expect(sm.awaitingResumeFor("did:plc:q", "m")).toBe(0);
+
+  expect(sm.resume("one", "did:plc:p", "m", "tok-one", 0).status).toBe("resume");
+  expect(sm.awaitingResumeFor("did:plc:p", "m")).toBe(1);
+
+  vi.advanceTimersByTime(1_001);
+  expect(sm.has("two")).toBe(false);
+  expect(sm.awaitingResumeFor("did:plc:p", "m")).toBe(0);
+  expect(sm.has("one")).toBe(true);
+});
+
 test("closeForMachine drains only the target machine's sessions and clears their idle timers", () => {
   const fired: string[] = [];
   const sm = new SessionManager({
