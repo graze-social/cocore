@@ -821,9 +821,10 @@ const waitForChallenge = (agent: FakeAgent, timeout = 1_000): Promise<void> =>
 
 async function startSecondAgentHarness(
   opts: Partial<Parameters<typeof handleConnection>[4]> = {},
+  sessionOpts: ConstructorParameters<typeof SessionManager>[0] = {},
 ): Promise<DropHarness> {
   const registry = new ProviderRegistry();
-  const sessions = new SessionManager({ idleTimeoutMs: 10_000 });
+  const sessions = new SessionManager({ idleTimeoutMs: 10_000, ...sessionOpts });
   const server = createServer();
   const wss = new WebSocketServer({ server, path: "/v1/agent", perMessageDeflate: false });
   wss.on("connection", (socket, req) =>
@@ -1075,4 +1076,203 @@ describe("a second agent for a connected machine", () => {
     expect(h.registry.get(DID, "a")?.encryptionPubKey).toBe("k-second");
     await stop(h, first, second);
   }, 5_000);
+
+  // A connection that goes with a job on it leaves the job parked for a short
+  // grace. Only the process that was running it can resume it, and it has to
+  // register again first, so the rule above must not keep it out.
+  describe("while a job on the machine is waiting to be resumed", () => {
+    const openJob = (h: DropHarness): ReturnType<typeof fakeSseRes> => {
+      const res = fakeSseRes();
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      h.sessions.open("sess-job", DID, "a", "did:plc:req", res as any, undefined, "tok-job");
+      return res;
+    };
+    const resumeJob = async (agent: FakeAgent): Promise<void> => {
+      agent.ws.send(
+        JSON.stringify({
+          type: "inference_resume",
+          session_id: "sess-job",
+          resume_token: "tok-job",
+          produced_seq: 0,
+        }),
+      );
+      await vi.waitFor(
+        () =>
+          expect(
+            agent.frames.some(
+              (f) => f["type"] === "inference_resume_result" && f["status"] === "resume",
+            ),
+          ).toBe(true),
+        { timeout: 1_000 },
+      );
+    };
+    const logged = (spy: { mock: { calls: unknown[][] } }, text: string): string[] =>
+      spy.mock.calls.map((c) => String(c[0])).filter((line) => line.includes(text));
+    const isWaiting = (spy: { mock: { calls: unknown[][] } }): Promise<void> =>
+      vi.waitFor(() => expect(logged(spy, "second agent for a connected")).toHaveLength(1), {
+        timeout: 1_000,
+      });
+    const slotIsFree = (h: DropHarness): Promise<void> =>
+      vi.waitFor(() => expect(h.registry.get(DID, "a")).toBeUndefined(), { timeout: 1_000 });
+
+    it("keeps the free slot for the agent that dropped with the job, which comes back and resumes it", async () => {
+      const h = await startSecondAgentHarness({ secondAgentHoldMs: 10_000 });
+      const errSpy = vi.spyOn(console, "error");
+      try {
+        const first = await connectAgent(h.url, DID, { answersProbe: true, key: "k-serving" });
+        await waitForChallenge(first);
+        const res = openJob(h);
+        const sibling = await connectAgent(h.url, DID, { answersProbe: true, key: "k-sibling" });
+        await isWaiting(errSpy);
+
+        first.ws.terminate(); // the connection goes with the job on it
+        await slotIsFree(h);
+        expect(h.sessions.awaitingResumeFor(DID, "a")).toBe(1);
+        // Several polls later the waiting agent has still not taken the slot.
+        await new Promise((r) => setTimeout(r, 150));
+        expect(h.registry.get(DID, "a")).toBeUndefined();
+        expect(challenges(sibling)).toBe(0);
+
+        // The process that had the job finds the machine free: no probe, no
+        // hold. It registers and picks its job up.
+        const back = await connectAgent(h.url, DID, { answersProbe: true, key: "k-serving" });
+        await waitForChallenge(back, 500);
+        await resumeJob(back);
+        expect(h.sessions.awaitingResumeFor(DID, "a")).toBe(0);
+        expect(res.writableEnded).toBe(false);
+
+        // And the waiting agent goes on waiting, now behind it.
+        await new Promise((r) => setTimeout(r, 150));
+        expect(h.registry.get(DID, "a")?.encryptionPubKey).toBe("k-serving");
+        expect(challenges(sibling)).toBe(0);
+        expect(sibling.isClosed()).toBe(false);
+        expect(back.isClosed()).toBe(false);
+        expect(logged(errSpy, "second agent admitted")).toEqual([]);
+        h.sessions.close("sess-job");
+        await stop(h, first, sibling, back);
+      } finally {
+        errSpy.mockRestore();
+      }
+    }, 5_000);
+
+    it("lets the waiting agent in once the job's grace has run out", async () => {
+      const h = await startSecondAgentHarness(
+        { secondAgentHoldMs: 10_000 },
+        { resumeGraceMs: 200 },
+      );
+      const errSpy = vi.spyOn(console, "error");
+      try {
+        const first = await connectAgent(h.url, DID, { answersProbe: true, key: "k-serving" });
+        await waitForChallenge(first);
+        const res = openJob(h);
+        const sibling = await connectAgent(h.url, DID, { answersProbe: true, key: "k-sibling" });
+        await isWaiting(errSpy);
+
+        const dropped = Date.now();
+        first.ws.terminate();
+        await waitForChallenge(sibling, 2_000);
+        // Not at the next poll, as it would be with nothing parked: only after
+        // the process that had the job has had its whole grace to come back.
+        expect(Date.now() - dropped).toBeGreaterThanOrEqual(180);
+        expect(res.chunks.join("")).toContain("resume-expired");
+        expect(h.registry.get(DID, "a")?.encryptionPubKey).toBe("k-sibling");
+        await stop(h, first, sibling);
+      } finally {
+        errSpy.mockRestore();
+      }
+    }, 5_000);
+
+    it("does not hold the agent coming back behind a sibling that got in first", async () => {
+      // A long probe timeout: were the returning agent probed or held, this
+      // would not finish in time.
+      const h = await startSecondAgentHarness({
+        secondAgentHoldMs: 10_000,
+        secondAgentProbeMs: 3_000,
+      });
+      const first = await connectAgent(h.url, DID, { answersProbe: true, key: "k-serving" });
+      await waitForChallenge(first);
+      const res = openJob(h);
+      first.ws.terminate();
+      await slotIsFree(h);
+
+      // The sibling arrives fresh in the gap, before the one that dropped is
+      // back. Nothing is connected, so it registers like any agent.
+      const sibling = await connectAgent(h.url, DID, { answersProbe: true, key: "k-sibling" });
+      await waitForChallenge(sibling);
+
+      const started = Date.now();
+      const back = await connectAgent(h.url, DID, { answersProbe: true, key: "k-serving" });
+      expect(await sibling.closed).toEqual({ code: 1000, reason: "replaced" });
+      await waitForChallenge(back);
+      await resumeJob(back);
+      expect(Date.now() - started).toBeLessThan(1_000);
+      expect(res.writableEnded).toBe(false);
+      expect(h.sessions.awaitingResumeFor(DID, "a")).toBe(0);
+
+      // With nothing parked any more the rule is back: the sibling is held.
+      const again = await connectAgent(h.url, DID, { answersProbe: true, key: "k-sibling" });
+      await new Promise((r) => setTimeout(r, 250));
+      expect(h.registry.get(DID, "a")?.encryptionPubKey).toBe("k-serving");
+      expect(challenges(again)).toBe(0);
+      expect(back.isClosed()).toBe(false);
+      h.sessions.close("sess-job");
+      await stop(h, first, sibling, back, again);
+    }, 5_000);
+
+    it("still holds a registration that did not prove its account behind one that did", async () => {
+      // `advisorDid` set and no token sent: registrations are admitted as ones
+      // that did not prove their account.
+      const h = await startSecondAgentHarness({ advisorDid: "did:web:advisor.cocore.dev" });
+      const errSpy = vi.spyOn(console, "error");
+      try {
+        const first = await connectAgent(h.url, DID, { answersProbe: true, key: "k-proven" });
+        await waitForChallenge(first);
+        h.registry.setRegistrationAuthenticated(DID, "a", true);
+        const res = openJob(h);
+        // A job parked on the machine while the proven agent is connected.
+        h.sessions.detachForMachine(DID, "a");
+        expect(h.sessions.awaitingResumeFor(DID, "a")).toBe(1);
+
+        const second = await connectAgent(h.url, DID, { answersProbe: true, key: "k-unproven" });
+        expect(await second.closed).toEqual({ code: 1013, reason: "second-agent" });
+        expect(h.registry.get(DID, "a")?.encryptionPubKey).toBe("k-proven");
+        expect(first.isClosed()).toBe(false);
+        expect(res.writableEnded).toBe(false);
+        const turnedAway = logged(errSpy, "second agent turned away");
+        expect(turnedAway).toHaveLength(1);
+        expect(turnedAway[0]).toContain("the connected one is still serving");
+        h.sessions.close("sess-job");
+        await stop(h, first, second);
+      } finally {
+        errSpy.mockRestore();
+      }
+    }, 5_000);
+
+    it("turns the waiting agent away, saying why, when its hold runs out with the job still parked", async () => {
+      const h = await startSecondAgentHarness({ secondAgentHoldMs: 400 });
+      const errSpy = vi.spyOn(console, "error");
+      try {
+        const first = await connectAgent(h.url, DID, { answersProbe: true, key: "k-serving" });
+        await waitForChallenge(first);
+        const res = openJob(h);
+        const sibling = await connectAgent(h.url, DID, { answersProbe: true, key: "k-sibling" });
+        await isWaiting(errSpy);
+        first.ws.terminate();
+
+        expect(await sibling.closed).toEqual({ code: 1013, reason: "second-agent" });
+        // It never took the slot, and the job is still there to be resumed.
+        expect(h.registry.get(DID, "a")).toBeUndefined();
+        expect(challenges(sibling)).toBe(0);
+        expect(h.sessions.awaitingResumeFor(DID, "a")).toBe(1);
+        expect(res.writableEnded).toBe(false);
+        const turnedAway = logged(errSpy, "second agent turned away");
+        expect(turnedAway).toHaveLength(1);
+        expect(turnedAway[0]).toContain("waiting for its agent to come back");
+        h.sessions.close("sess-job");
+        await stop(h, first, sibling);
+      } finally {
+        errSpy.mockRestore();
+      }
+    }, 5_000);
+  });
 });

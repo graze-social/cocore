@@ -293,6 +293,18 @@ export class SessionManager {
     return { detached, closed: legacy.length };
   }
 
+  /** How many of this machine's sessions are parked by {@link detachForMachine},
+   *  waiting for the agent that was running them to reconnect and resume.
+   *  Back to zero once each has been resumed or its grace has run out. */
+  awaitingResumeFor(providerDid: string, providerMachineId: string): number {
+    let n = 0;
+    for (const e of this.bySessionId.values()) {
+      if (!e.detached) continue;
+      if (e.providerDid === providerDid && e.providerMachineId === providerMachineId) n += 1;
+    }
+    return n;
+  }
+
   /** Validate a provider's reconnect claim and return the advisor high-water. */
   resume(
     sessionId: string,
