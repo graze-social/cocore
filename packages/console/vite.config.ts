@@ -14,6 +14,8 @@ import viteReact from "@vitejs/plugin-react";
 import { defineConfig, mergeConfig, type Plugin } from "vite";
 import { defineConfig as defineVitestConfig } from "vitest/config";
 
+import { httpKeepAlive } from "./src/lib/preview-keep-alive.ts";
+
 const rootDir = path.dirname(fileURLToPath(import.meta.url));
 
 /**
@@ -158,6 +160,7 @@ export default mergeConfig(
       tanstackStart(),
       viteReact({ include: /\.(mdx|js|jsx|ts|tsx)$/ }),
       assetCacheHeaders(),
+      httpKeepAlive(),
     ],
   }),
   defineVitestConfig({

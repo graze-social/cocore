@@ -16,6 +16,8 @@ import { timingSafeEqual } from "node:crypto";
 import { HttpRouter } from "@effect/platform";
 import { Effect } from "effect";
 
+import { applyKeepAliveTimeout, keepAliveTimeoutFromEnv } from "@cocore/o11y/keep-alive";
+
 import {
   type AppviewOAuthClient,
   isOAuthConfigured,
@@ -463,6 +465,10 @@ export function buildAppviewNodeHandler(store: Store, opts: BuildServerOptions =
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
+  // How long both listeners hold an idle keep-alive connection (see
+  // @cocore/o11y/keep-alive). Unset keeps Node's default. Read first, so a
+  // malformed value stops the start before the database is opened.
+  const keepAliveMs = keepAliveTimeoutFromEnv();
   const port = Number(process.env["COCORE_API_PORT"] ?? 8080);
   const dbPath = process.env["COCORE_DB"] ?? "./appview.db";
   const store = new Store(dbPath);
@@ -486,11 +492,16 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const { full, public: publicApp } = buildAppviewSplit(store, opts);
 
   const publicHandler = await appviewNodeHandler(publicApp);
-  createServer(publicHandler).listen(port, () => {
+  const publicServer = createServer(publicHandler);
+  applyKeepAliveTimeout(publicServer, keepAliveMs);
+  publicServer.listen(port, () => {
     console.error(
       `appview api: public listening on :${port} db=${dbPath}` +
         (appviewDid ? ` account=on(aud=${appviewDid})` : ""),
     );
+    if (keepAliveMs !== undefined) {
+      console.error(`appview api: idle connections held for ${keepAliveMs}ms`);
+    }
   });
 
   const internalPortRaw = process.env["COCORE_APPVIEW_INTERNAL_PORT"];
@@ -501,7 +512,9 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     // Railway service's internal interface) when the console runs elsewhere.
     const internalHost = process.env["COCORE_APPVIEW_INTERNAL_HOST"] ?? "127.0.0.1";
     const internalHandler = await appviewNodeHandler(full);
-    createServer(internalHandler).listen(internalPort, internalHost, () => {
+    const internalServer = createServer(internalHandler);
+    applyKeepAliveTimeout(internalServer, keepAliveMs);
+    internalServer.listen(internalPort, internalHost, () => {
       console.error(`appview api: internal listening on ${internalHost}:${internalPort}`);
     });
   }

@@ -32,6 +32,7 @@ import { Store } from "@cocore/appview/store";
 import { buildAppviewSplit } from "@cocore/appview/api";
 import { AccountStore } from "@cocore/appview/account-store";
 import { makeRuntime, metrics, record } from "@cocore/o11y";
+import { applyKeepAliveTimeout, keepAliveTimeoutFromEnv } from "@cocore/o11y/keep-alive";
 import { err, header, jsonBody, makeNodeHandler, ok, searchParams } from "@cocore/o11y/http";
 import { Exchange } from "@cocore/exchange";
 import { bootstrapExchangeRecords } from "@cocore/exchange/bootstrap";
@@ -358,6 +359,15 @@ const LEADERBOARD_TTL_MS = CONFIG.leaderboardTtlMs;
 // flight get HTTP_DRAIN_MS to finish before their connections are dropped.
 const STOP_TIMEOUT_MS = 8_000;
 const HTTP_DRAIN_MS = 5_000;
+
+// How long both HTTP listeners hold an idle keep-alive connection, for a
+// deployment behind a proxy that reuses its connections for longer than
+// Node's 5 seconds (see @cocore/o11y/keep-alive). Unset keeps Node's
+// default. Read here with the rest of the configuration so a malformed value
+// stops the start before anything is opened; it goes through the shared
+// reader, not CONFIG, so every service parses the one setting the same way.
+// A longer hold does not slow the stop: closeServer drops idle connections.
+const HTTP_KEEP_ALIVE_MS = keepAliveTimeoutFromEnv();
 
 async function main() {
   // Registered before anything is opened, so a stop during boot still closes
@@ -845,6 +855,7 @@ async function main() {
   // to Honeycomb when OTLP is configured).
   const appviewFull = await makeNodeHandler(appview.full, { serviceName: "cocore-appview" });
   const appviewServer = createServer(appviewFull);
+  applyKeepAliveTimeout(appviewServer, HTTP_KEEP_ALIVE_MS);
   await new Promise<void>((r) => appviewServer.listen(APPVIEW_PORT, r));
   shutdown.onStop("appview http", () => closeServer(appviewServer, HTTP_DRAIN_MS));
   console.error(
@@ -1325,9 +1336,13 @@ async function main() {
   const bridgeApp = HttpRouter.concatAll(bridgeRouter, appview.public);
   const bridgeHandler = await makeNodeHandler(bridgeApp, { serviceName: "cocore-services" });
   const bridge = createServer(bridgeHandler);
+  applyKeepAliveTimeout(bridge, HTTP_KEEP_ALIVE_MS);
   await new Promise<void>((r) => bridge.listen(PORT, r));
   shutdown.onStop("bridge http", () => closeServer(bridge, HTTP_DRAIN_MS));
   console.error(`bridge: listening on :${PORT}`);
+  if (HTTP_KEEP_ALIVE_MS !== undefined) {
+    console.error(`http: idle connections held for ${HTTP_KEEP_ALIVE_MS}ms on both listeners`);
+  }
 
   await new Promise(() => {});
 }
