@@ -25,9 +25,9 @@ import {
   verifyCodeAttestation,
 } from "./attest.ts";
 import { type DidDocumentResolver, LXM_REGISTER, verifyServiceAuthToken } from "./did-auth.ts";
-import type { AdvisorMessage, AttestationChallenge } from "./protocol.ts";
+import type { AdvisorMessage, AttestationChallenge, Register } from "./protocol.ts";
 import { validateFrame } from "./protocol.ts";
-import { CRASH_LOOP_THRESHOLD, ProviderRegistry } from "./registry.ts";
+import { CRASH_LOOP_THRESHOLD, type ProviderEntry, ProviderRegistry } from "./registry.ts";
 import type { SessionManager } from "./sessions.ts";
 import { SHUTDOWN_CLOSE_REASON, SHUTDOWN_REFUSE_CODE, type ShutdownGate } from "./shutdown.ts";
 
@@ -136,6 +136,21 @@ export interface ConnectionConfig {
    *  job(s) to end. Defaults to 500ms — tighter than the recycle's poll
    *  because the whole stop runs on a budget of seconds. */
   shutdownDrainPollMs?: number;
+  /** How long a registration for a machine that another agent process is
+   *  serving right now is kept waiting before it is turned away (see
+   *  `turnedAwayAsSecondAgent` in `handleConnection`). It is also, give or
+   *  take the agent's own two seconds, how often such an agent comes back.
+   *  0 or absent turns this off: every registration replaces the one before
+   *  it, as it always did. */
+  secondAgentHoldMs?: number;
+  /** How long the connected agent has to answer the probe that decides
+   *  whether it is still there. Defaults to 1500ms, the job preflight's
+   *  budget. A reconnect that left a dead socket behind waits this long,
+   *  once, before it takes over. */
+  secondAgentProbeMs?: number;
+  /** How often a waiting registration looks again to see whether the machine
+   *  is free. Defaults to 1000ms. */
+  secondAgentPollMs?: number;
   /** APNs sender config for the code-identity challenge. Null/absent disables
    *  it: no challenges are sent and confidential eligibility is NOT gated on
    *  code-attestation (the pre-APNs behavior). Set exactly when the advisor has
@@ -163,6 +178,12 @@ export interface ConnectionConfig {
   didResolver?: DidDocumentResolver;
 }
 
+/** Close sent to a second agent that is turned away: "try again later", the
+ *  code a stopping or full advisor uses, with a reason of its own so the log,
+ *  and an agent that chooses to read it, can tell this from a restart. */
+const SECOND_AGENT_CLOSE_CODE = 1013;
+const SECOND_AGENT_CLOSE_REASON = "second-agent";
+
 export function handleConnection(
   socket: WebSocket,
   req: IncomingMessage,
@@ -181,6 +202,9 @@ export function handleConnection(
   let keepaliveTimer: NodeJS.Timeout | null = null;
   let recycleTimer: NodeJS.Timeout | null = null;
   let shutdownTimer: NodeJS.Timeout | null = null;
+  // Set by the close handler, so work that outlives an `await` can tell that
+  // its socket has gone.
+  let socketClosed = false;
 
   console.error(`[ws] open peer=${peer}`);
 
@@ -466,7 +490,88 @@ export function handleConnection(
       });
   });
 
+  // TWO AGENTS, ONE MACHINE. Two agent processes on the same Mac register as
+  // the same (account, machine). Left to it they evict each other for ever:
+  // each registration closes the other's connection ("replaced"), and an
+  // agent comes back two seconds after a clean close with its backoff reset.
+  // Seen in production at one swap every 2.6 seconds for weeks. Each swap
+  // makes a fresh registry entry (newest heartbeat, health wiped), detaches
+  // whatever the machine was running, and mints a registration token.
+  //
+  // So a registration does not replace a connection that is still being
+  // served. The test is the probe the job preflight uses: a `ping` that only
+  // an agent's own serve loop can answer. A process that is reconnecting has
+  // already let go of its old connection, so nothing answers on it and the
+  // newcomer replaces it, as before, once the probe times out. An answer
+  // means another process is serving this machine right now. (The encryption
+  // key cannot tell the two cases apart: a hardware-held key is the same in
+  // every process on the Mac.)
+  //
+  // The newcomer then waits. If the connected agent goes, the newcomer takes
+  // over within one poll, so a restart that overlaps the old process is not
+  // turned away. Otherwise it is closed when the hold runs out. The hold is
+  // what sets the pace: an agent retries about two seconds after any close,
+  // so nothing shorter slows it down.
+  //
+  // A registration that proved its account never waits behind one that did
+  // not: that one may not be the account's own agent at all.
+  const connectedAgent = (
+    reg: Register,
+    machineId: string,
+    authenticated: boolean,
+  ): ProviderEntry | null => {
+    if (!config.secondAgentHoldMs || config.secondAgentHoldMs <= 0) return null;
+    const entry = registry.get(reg.provider_did, machineId);
+    if (!entry || entry.send === send) return null;
+    if (authenticated && !entry.registrationAuthenticated) return null;
+    return entry;
+  };
+
+  // Set once this socket's registration has been turned away, so frames it
+  // queued while it waited (its heartbeats, mostly) are dropped instead of
+  // each being logged as arriving "before register".
+  let turnedAway = false;
+
+  // Returns true when this registration has been dealt with (turned away, or
+  // its socket went while it waited) and must not go on to register.
+  const turnedAwayAsSecondAgent = async (
+    reg: Register,
+    machineId: string,
+    authenticated: boolean,
+    connected: ProviderEntry,
+  ): Promise<boolean> => {
+    const answered = await connected.ping(config.secondAgentProbeMs ?? 1_500);
+    if (socketClosed) return true;
+    if (!answered) return false;
+
+    const holdMs = config.secondAgentHoldMs ?? 0;
+    const who = `did=${reg.provider_did} machine=${machineId} peer=${peer}`;
+    console.error(
+      `[ws] second agent for a connected machine ${who}; the connected one answered, holding this one up to ${holdMs}ms`,
+    );
+    const pollMs = Math.max(1, config.secondAgentPollMs ?? 1_000);
+    const deadline = Date.now() + holdMs;
+    while (Date.now() < deadline) {
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, Math.max(1, Math.min(pollMs, deadline - Date.now()))).unref();
+      });
+      if (socketClosed) return true;
+      if (config.shutdown?.stopping) {
+        close(SHUTDOWN_REFUSE_CODE, SHUTDOWN_CLOSE_REASON);
+        return true;
+      }
+      if (!connectedAgent(reg, machineId, authenticated)) {
+        console.error(`[ws] second agent admitted ${who}; the connected one left`);
+        return false;
+      }
+    }
+    console.error(`[ws] second agent turned away ${who}; the connected one is still serving`);
+    close(SECOND_AGENT_CLOSE_CODE, SECOND_AGENT_CLOSE_REASON);
+    return true;
+  };
+
   const onMessage = async (msg: AdvisorMessage): Promise<void> => {
+    if (turnedAway) return;
     switch (msg.type) {
       case "register": {
         // A stopping advisor takes no new registrations: the machine would
@@ -535,6 +640,19 @@ export function handleConnection(
           }
         }
         const incomingMachineId = ProviderRegistry.machineIdOf(msg);
+        const connected = connectedAgent(msg, incomingMachineId, registrationAuthenticated);
+        if (
+          connected &&
+          (await turnedAwayAsSecondAgent(
+            msg,
+            incomingMachineId,
+            registrationAuthenticated,
+            connected,
+          ))
+        ) {
+          turnedAway = true;
+          return;
+        }
         const previous = registry.get(msg.provider_did, incomingMachineId);
         if (previous && previous.send !== send) {
           // Fence sessions before replacing the old transport. Legacy jobs fail
@@ -881,6 +999,7 @@ export function handleConnection(
   };
 
   socket.on("close", (code, reason) => {
+    socketClosed = true;
     if (challengeTimer) clearInterval(challengeTimer);
     if (keepaliveTimer) clearInterval(keepaliveTimer);
     if (recycleTimer) clearTimeout(recycleTimer);

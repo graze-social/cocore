@@ -752,3 +752,327 @@ describe("provider mid-job socket drop", () => {
     }
   }, 5_000);
 });
+
+// Two agent processes on one Mac register as the same (account, machine).
+// Each registration used to replace the other, and an agent comes straight
+// back after a clean close, so the two swapped places for ever. These tests
+// pin the rule that ended it: a registration does not replace a connection
+// that still answers the advisor's probe.
+
+interface FakeAgent {
+  ws: WebSocket;
+  frames: Array<Record<string, unknown>>;
+  /** Resolves with the close the advisor (or the test) ended this socket with. */
+  closed: Promise<{ code: number; reason: string }>;
+  isClosed: () => boolean;
+  register: () => void;
+}
+
+/** Connect and register without waiting for anything back: an agent that is
+ *  kept waiting is sent no challenge. `answersProbe` makes this a live agent,
+ *  whose serve loop answers the advisor's `ping`; without it the socket
+ *  stands for one its process has already let go of. */
+async function connectAgent(
+  url: string,
+  did: string,
+  opts: { answersProbe: boolean; key: string },
+): Promise<FakeAgent> {
+  const ws = new WebSocket(url);
+  await new Promise<void>((r) => ws.once("open", () => r()));
+  const frames: Array<Record<string, unknown>> = [];
+  ws.on("message", (data) => {
+    const frame = JSON.parse(data.toString("utf-8")) as Record<string, unknown>;
+    frames.push(frame);
+    if (opts.answersProbe && frame["type"] === "ping") {
+      ws.send(JSON.stringify({ type: "pong", nonce: frame["nonce"] }));
+    }
+  });
+  let done = false;
+  const closed = new Promise<{ code: number; reason: string }>((resolve) => {
+    ws.once("close", (code, reason) => {
+      done = true;
+      resolve({ code, reason: reason.toString("utf-8") });
+    });
+  });
+  const register = (): void => {
+    ws.send(
+      JSON.stringify({
+        type: "register",
+        provider_did: did,
+        machine_label: "m1",
+        chip: "M4",
+        ram_gb: 16,
+        supported_models: ["stub"],
+        encryption_pub_key: opts.key,
+        attestation_pub_key: "a", // no machine_id → machineId falls back to this
+        attestation_uri: "",
+      }),
+    );
+  };
+  register();
+  return { ws, frames, closed, isClosed: () => done, register };
+}
+
+const challenges = (agent: FakeAgent): number =>
+  agent.frames.filter((f) => f["type"] === "attestation_challenge").length;
+
+const waitForChallenge = (agent: FakeAgent, timeout = 1_000): Promise<void> =>
+  vi.waitFor(() => expect(challenges(agent)).toBeGreaterThan(0), { timeout });
+
+async function startSecondAgentHarness(
+  opts: Partial<Parameters<typeof handleConnection>[4]> = {},
+): Promise<DropHarness> {
+  const registry = new ProviderRegistry();
+  const sessions = new SessionManager({ idleTimeoutMs: 10_000 });
+  const server = createServer();
+  const wss = new WebSocketServer({ server, path: "/v1/agent", perMessageDeflate: false });
+  wss.on("connection", (socket, req) =>
+    handleConnection(socket, req, registry, sessions, {
+      rechallengeIntervalMs: 60_000,
+      responseTimeoutMs: 30_000,
+      secondAgentHoldMs: 300,
+      secondAgentProbeMs: 150,
+      secondAgentPollMs: 20,
+      ...opts,
+    }),
+  );
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const addr = server.address();
+  if (!addr || typeof addr === "string") throw new Error("no addr");
+  return { server, url: `ws://127.0.0.1:${addr.port}/v1/agent`, registry, sessions };
+}
+
+describe("a second agent for a connected machine", () => {
+  const DID = "did:plc:twoagents";
+  const stop = (h: DropHarness, ...agents: FakeAgent[]): Promise<void> => {
+    for (const agent of agents) agent.ws.terminate();
+    return new Promise<void>((r) => h.server.close(() => r()));
+  };
+
+  it("keeps the connected agent and turns the second away when the hold runs out", async () => {
+    const h = await startSecondAgentHarness();
+    const first = await connectAgent(h.url, DID, { answersProbe: true, key: "k-first" });
+    await waitForChallenge(first);
+    const entry = h.registry.get(DID, "a");
+    const res = fakeSseRes();
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    h.sessions.open("sess-kept", DID, "a", "did:plc:req", res as any);
+    const upsert = vi.spyOn(h.registry, "upsert");
+    const detach = vi.spyOn(h.sessions, "detachForMachine");
+
+    const started = Date.now();
+    const second = await connectAgent(h.url, DID, { answersProbe: true, key: "k-second" });
+    expect(await second.closed).toEqual({ code: 1013, reason: "second-agent" });
+    // It was kept waiting for the hold, not sent away at once: an agent is
+    // back two seconds after any close, so the hold is what slows it down.
+    expect(Date.now() - started).toBeGreaterThanOrEqual(280);
+
+    // Nothing about the connected agent changed: same registry entry (so the
+    // same heartbeat, health and key), its job still running, never closed.
+    expect(h.registry.get(DID, "a")).toBe(entry);
+    expect(h.registry.get(DID, "a")?.encryptionPubKey).toBe("k-first");
+    expect(upsert).not.toHaveBeenCalled();
+    expect(detach).not.toHaveBeenCalled();
+    expect(h.sessions.has("sess-kept")).toBe(true);
+    expect(first.isClosed()).toBe(false);
+    expect(challenges(second)).toBe(0);
+    await stop(h, first, second);
+  }, 5_000);
+
+  it("holds the second agent every time it comes back", async () => {
+    const h = await startSecondAgentHarness({ secondAgentHoldMs: 120 });
+    const first = await connectAgent(h.url, DID, { answersProbe: true, key: "k-first" });
+    await waitForChallenge(first);
+    const upsert = vi.spyOn(h.registry, "upsert");
+    for (let i = 0; i < 4; i += 1) {
+      const again = await connectAgent(h.url, DID, { answersProbe: true, key: "k-second" });
+      expect((await again.closed).reason).toBe("second-agent");
+    }
+    expect(upsert).not.toHaveBeenCalled();
+    expect(first.isClosed()).toBe(false);
+    expect(challenges(first)).toBe(1);
+    await stop(h, first);
+  }, 5_000);
+
+  it("replaces a connection that no longer answers, as before", async () => {
+    // The reconnect case: the earlier socket is still in the registry, but
+    // its process has gone, so nothing answers the probe on it.
+    const h = await startSecondAgentHarness({ secondAgentHoldMs: 10_000 });
+    const gone = await connectAgent(h.url, DID, { answersProbe: false, key: "k-gone" });
+    await waitForChallenge(gone);
+    const res = fakeSseRes();
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    h.sessions.open("sess-on-gone", DID, "a", "did:plc:req", res as any);
+    const back = await connectAgent(h.url, DID, { answersProbe: true, key: "k-back" });
+    expect((await gone.closed).reason).toBe("replaced");
+    await waitForChallenge(back);
+    expect(h.registry.get(DID, "a")?.encryptionPubKey).toBe("k-back");
+    expect(back.isClosed()).toBe(false);
+    // And its job is fenced off exactly as a replacement always did.
+    expect(res.writableEnded).toBe(true);
+    expect(h.sessions.has("sess-on-gone")).toBe(false);
+    await stop(h, gone, back);
+  }, 5_000);
+
+  it("does not wait on a probe when the earlier connection has already closed", async () => {
+    const h = await startSecondAgentHarness({ secondAgentProbeMs: 3_000 });
+    const gone = await connectAgent(h.url, DID, { answersProbe: true, key: "k-gone" });
+    await waitForChallenge(gone);
+    gone.ws.terminate();
+    await vi.waitFor(() => expect(h.registry.get(DID, "a")).toBeUndefined(), { timeout: 1_000 });
+    const back = await connectAgent(h.url, DID, { answersProbe: true, key: "k-back" });
+    await waitForChallenge(back, 500);
+    await stop(h, back);
+  }, 5_000);
+
+  it("admits the waiting agent as soon as the connected one leaves", async () => {
+    const h = await startSecondAgentHarness({ secondAgentHoldMs: 10_000 });
+    const errSpy = vi.spyOn(console, "error");
+    try {
+      const first = await connectAgent(h.url, DID, { answersProbe: true, key: "k-first" });
+      await waitForChallenge(first);
+      const second = await connectAgent(h.url, DID, { answersProbe: true, key: "k-second" });
+      await vi.waitFor(
+        () =>
+          expect(
+            errSpy.mock.calls.some((c) => String(c[0]).includes("second agent for a connected")),
+          ).toBe(true),
+        { timeout: 1_000 },
+      );
+      expect(challenges(second)).toBe(0);
+
+      first.ws.close();
+      await waitForChallenge(second);
+      expect(h.registry.get(DID, "a")?.encryptionPubKey).toBe("k-second");
+      expect(second.isClosed()).toBe(false);
+      await stop(h, first, second);
+    } finally {
+      errSpy.mockRestore();
+    }
+  }, 5_000);
+
+  it("does not register a waiting agent that hung up before the machine came free", async () => {
+    const h = await startSecondAgentHarness({ secondAgentHoldMs: 10_000 });
+    const first = await connectAgent(h.url, DID, { answersProbe: true, key: "k-first" });
+    await waitForChallenge(first);
+    const upsert = vi.spyOn(h.registry, "upsert");
+    const second = await connectAgent(h.url, DID, { answersProbe: true, key: "k-second" });
+    await new Promise((r) => setTimeout(r, 250)); // past the probe: it is waiting
+    second.ws.terminate();
+    await second.closed;
+    await new Promise((r) => setTimeout(r, 50));
+    first.ws.close();
+    await vi.waitFor(() => expect(h.registry.get(DID, "a")).toBeUndefined(), { timeout: 1_000 });
+    // Several polls later the machine is still free: nothing took the slot.
+    await new Promise((r) => setTimeout(r, 150));
+    expect(h.registry.get(DID, "a")).toBeUndefined();
+    expect(upsert).not.toHaveBeenCalled();
+    await stop(h, first, second);
+  }, 5_000);
+
+  it("does not replace anything for an agent that hung up during the probe", async () => {
+    const h = await startSecondAgentHarness();
+    const silent = await connectAgent(h.url, DID, { answersProbe: false, key: "k-silent" });
+    await waitForChallenge(silent);
+    const entry = h.registry.get(DID, "a");
+    const second = await connectAgent(h.url, DID, { answersProbe: true, key: "k-second" });
+    await new Promise((r) => setTimeout(r, 40)); // registered, probe still out
+    second.ws.terminate();
+    await second.closed;
+    await new Promise((r) => setTimeout(r, 300)); // well past the probe's timeout
+    expect(h.registry.get(DID, "a")).toBe(entry);
+    expect(silent.isClosed()).toBe(false);
+    await stop(h, silent, second);
+  }, 5_000);
+
+  it("never keeps a registration that proved its account waiting behind one that did not", async () => {
+    const h = await startSecondAgentHarness({ secondAgentHoldMs: 10_000 });
+    const first = await connectAgent(h.url, DID, { answersProbe: true, key: "k-unproven" });
+    await waitForChallenge(first);
+    h.registry.setRegistrationAuthenticated(DID, "a", false);
+    // No `advisorDid` in this harness, so this registration counts as proven.
+    const second = await connectAgent(h.url, DID, { answersProbe: true, key: "k-proven" });
+    expect((await first.closed).reason).toBe("replaced");
+    await waitForChallenge(second);
+    expect(h.registry.get(DID, "a")?.encryptionPubKey).toBe("k-proven");
+    await stop(h, first, second);
+  }, 5_000);
+
+  it("keeps an unproven registration waiting behind a proven one", async () => {
+    // `advisorDid` set and no token sent: the registration is admitted, but
+    // as one that did not prove its account.
+    const h = await startSecondAgentHarness({ advisorDid: "did:web:advisor.cocore.dev" });
+    const first = await connectAgent(h.url, DID, { answersProbe: true, key: "k-proven" });
+    await waitForChallenge(first);
+    h.registry.setRegistrationAuthenticated(DID, "a", true);
+    const second = await connectAgent(h.url, DID, { answersProbe: true, key: "k-unproven" });
+    expect((await second.closed).reason).toBe("second-agent");
+    expect(h.registry.get(DID, "a")?.encryptionPubKey).toBe("k-proven");
+    expect(first.isClosed()).toBe(false);
+    await stop(h, first, second);
+  }, 5_000);
+
+  it("does not probe a socket that registers again as if it were another agent", async () => {
+    // A socket that registers twice has always been closed as "replaced" by
+    // its own second registration. That is left alone, and at once: probing
+    // itself could only time out, because its answer would queue behind the
+    // registration that is waiting for it.
+    const h = await startSecondAgentHarness({ secondAgentProbeMs: 3_000 });
+    const agent = await connectAgent(h.url, DID, { answersProbe: true, key: "k-one" });
+    await waitForChallenge(agent);
+    const started = Date.now();
+    agent.register();
+    expect(await agent.closed).toEqual({ code: 1000, reason: "replaced" });
+    expect(Date.now() - started).toBeLessThan(1_000);
+    await stop(h, agent);
+  }, 5_000);
+
+  it("drops what a turned-away agent sent while it waited", async () => {
+    const h = await startSecondAgentHarness();
+    const errSpy = vi.spyOn(console, "error");
+    try {
+      const first = await connectAgent(h.url, DID, { answersProbe: true, key: "k-first" });
+      await waitForChallenge(first);
+      const second = await connectAgent(h.url, DID, { answersProbe: true, key: "k-second" });
+      // A real agent heartbeats every 30 seconds whether or not it has been
+      // admitted; these queue behind the registration that is waiting.
+      second.ws.send(JSON.stringify({ type: "heartbeat" }));
+      second.ws.send(JSON.stringify({ type: "heartbeat" }));
+      expect(await second.closed).toEqual({ code: 1013, reason: "second-agent" });
+      // Let the queued frames drain before reading the log.
+      await new Promise((r) => setTimeout(r, 50));
+      const lines = errSpy.mock.calls.map((c) => String(c[0]));
+      expect(lines.filter((l) => l.includes("before register"))).toEqual([]);
+      expect(lines.filter((l) => l.includes("second agent turned away"))).toHaveLength(1);
+      await stop(h, first, second);
+    } finally {
+      errSpy.mockRestore();
+    }
+  }, 5_000);
+
+  it("lets a waiting registration go with the retryable close when the advisor is stopping", async () => {
+    const gate = { stopping: false, onDrain: () => () => {} };
+    const h = await startSecondAgentHarness({ secondAgentHoldMs: 10_000, shutdown: gate });
+    const first = await connectAgent(h.url, DID, { answersProbe: true, key: "k-first" });
+    await waitForChallenge(first);
+    const upsert = vi.spyOn(h.registry, "upsert");
+    const second = await connectAgent(h.url, DID, { answersProbe: true, key: "k-second" });
+    await new Promise((r) => setTimeout(r, 250));
+    expect(second.isClosed()).toBe(false);
+    gate.stopping = true;
+    expect(await second.closed).toEqual({ code: 1013, reason: "shutdown" });
+    expect(upsert).not.toHaveBeenCalled();
+    await stop(h, first, second);
+  }, 5_000);
+
+  it("replaces on every registration when no hold is configured", async () => {
+    const h = await startSecondAgentHarness({ secondAgentHoldMs: 0 });
+    const first = await connectAgent(h.url, DID, { answersProbe: true, key: "k-first" });
+    await waitForChallenge(first);
+    const second = await connectAgent(h.url, DID, { answersProbe: true, key: "k-second" });
+    expect((await first.closed).reason).toBe("replaced");
+    await waitForChallenge(second);
+    expect(h.registry.get(DID, "a")?.encryptionPubKey).toBe("k-second");
+    await stop(h, first, second);
+  }, 5_000);
+});

@@ -94,6 +94,9 @@ const CONFIG = Effect.runSync(
     wsMaxConnectionDrainMs: Config.integer("COCORE_ADVISOR_WS_MAX_CONNECTION_DRAIN_MS").pipe(
       Config.withDefault(180_000),
     ),
+    secondAgentHoldMs: Config.integer("COCORE_ADVISOR_SECOND_AGENT_HOLD_MS").pipe(
+      Config.withDefault(60_000),
+    ),
     reprobeIntervalMs: Config.integer("COCORE_ADVISOR_REPROBE_INTERVAL_MS").pipe(
       Config.withDefault(5_000),
     ),
@@ -243,6 +246,13 @@ const WS_MAX_CONNECTION_MS = CONFIG.wsMaxConnectionMs;
  *  capped at WS_MAX_CONNECTION_MS, so the margin against Railway's own ~15-min
  *  cut is unchanged. 0 restores the old close-on-the-dot behavior. */
 const WS_MAX_CONNECTION_DRAIN_MS = CONFIG.wsMaxConnectionDrainMs;
+/** How long a registration for a machine that another agent process is
+ *  already serving is kept waiting before it is turned away, and so roughly
+ *  how often that agent comes back. Two agents on one Mac otherwise evict
+ *  each other every couple of seconds, for ever (see
+ *  `turnedAwayAsSecondAgent` in connection.ts). 0 restores
+ *  replace-on-every-registration. */
+const SECOND_AGENT_HOLD_MS = CONFIG.secondAgentHoldMs;
 /** How often to re-probe machines currently in bad standing, to detect that
  *  one has self-righted and restore it to routing. Short so a recovered
  *  machine — especially the only one serving a model — rejoins within
@@ -742,6 +752,7 @@ async function main(): Promise<void> {
           keepaliveMaxMissed: WS_KEEPALIVE_MAX_MISSED,
           maxConnectionMs: WS_MAX_CONNECTION_MS,
           maxConnectionDrainMs: WS_MAX_CONNECTION_DRAIN_MS,
+          secondAgentHoldMs: SECOND_AGENT_HOLD_MS,
           shutdown,
           apns: apnsConfig,
           // C1: DID-bound registration. advisorDid unset → auth off.
@@ -832,7 +843,7 @@ async function main(): Promise<void> {
   const boundAddr = http.address();
   const boundPort = boundAddr && typeof boundAddr === "object" ? boundAddr.port : PORT;
   console.error(
-    `advisor: http+ws on :${boundPort} (heartbeat-timeout=${HEARTBEAT_TIMEOUT_MS}ms, session-idle=${SESSION_IDLE_TIMEOUT_MS}ms, session-first-chunk=${SESSION_FIRST_CHUNK_TIMEOUT_MS}ms, session-resume-grace=${SESSION_RESUME_GRACE_MS}ms, rechallenge=${RECHALLENGE_INTERVAL_MS}ms, challenge-response-timeout=${CHALLENGE_RESPONSE_TIMEOUT_MS}ms, attestation-max-age=${ATTESTATION_MAX_AGE_MS}ms, ws-keepalive=${WS_KEEPALIVE_INTERVAL_MS}ms, ws-keepalive-max-missed=${WS_KEEPALIVE_MAX_MISSED}, ws-max-connection=${WS_MAX_CONNECTION_MS}ms, ws-max-connection-drain=${WS_MAX_CONNECTION_DRAIN_MS}ms, perMessageDeflate=off)`,
+    `advisor: http+ws on :${boundPort} (heartbeat-timeout=${HEARTBEAT_TIMEOUT_MS}ms, session-idle=${SESSION_IDLE_TIMEOUT_MS}ms, session-first-chunk=${SESSION_FIRST_CHUNK_TIMEOUT_MS}ms, session-resume-grace=${SESSION_RESUME_GRACE_MS}ms, second-agent-hold=${SECOND_AGENT_HOLD_MS}ms, rechallenge=${RECHALLENGE_INTERVAL_MS}ms, challenge-response-timeout=${CHALLENGE_RESPONSE_TIMEOUT_MS}ms, attestation-max-age=${ATTESTATION_MAX_AGE_MS}ms, ws-keepalive=${WS_KEEPALIVE_INTERVAL_MS}ms, ws-keepalive-max-missed=${WS_KEEPALIVE_MAX_MISSED}, ws-max-connection=${WS_MAX_CONNECTION_MS}ms, ws-max-connection-drain=${WS_MAX_CONNECTION_DRAIN_MS}ms, perMessageDeflate=off)`,
   );
   console.error(
     "advisor: WS connection-stability config tuned for Railway's edge (frequent keepalive under the idle cutoff, compression off, proactive recycle under the 15-min cap)",
