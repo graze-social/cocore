@@ -148,13 +148,23 @@ final class EnrollmentProbeTests: XCTestCase {
 
     // MARK: the bounded run
 
+    /// What "came back promptly" means below. Loose on purpose: these tests
+    /// also run on shared CI machines, where starting a process can take a
+    /// while. It only has to be well short of how long the run would last if
+    /// it waited for the child (60 s) or for its own timer (30 s).
+    private let promptly: TimeInterval = 15
+
+    /// How long a child that is going to be cut off is given first. Long
+    /// enough for a slow machine to start it and let it record its pid.
+    private let cutOffAfter: TimeInterval = 3
+
     func testRunReturnsOutputAndStatus() {
         let started = Date()
         XCTAssertEqual(
-            EnrollmentProbe.run("/bin/echo", ["hello"], timeout: 10),
+            EnrollmentProbe.run("/bin/echo", ["hello"], timeout: 30),
             .exited(status: 0, output: "hello\n"))
         // A tool that answers at once is not made to wait out any timer.
-        XCTAssertLessThan(Date().timeIntervalSince(started), 5)
+        XCTAssertLessThan(Date().timeIntervalSince(started), promptly)
     }
 
     func testRunReportsAFailingExitAndCollectsStderr() {
@@ -174,9 +184,10 @@ final class EnrollmentProbeTests: XCTestCase {
         let pidFile = try temporaryPidFile()
         let started = Date()
         let result = EnrollmentProbe.run(
-            "/bin/sh", ["-c", "echo $$ > \"$0\"; exec sleep 60", pidFile.path], timeout: 1.5)
+            "/bin/sh", ["-c", "echo $$ > \"$0\"; exec sleep 60", pidFile.path],
+            timeout: cutOffAfter)
         XCTAssertEqual(result, .timedOut)
-        XCTAssertLessThan(Date().timeIntervalSince(started), 6)
+        XCTAssertLessThan(Date().timeIntervalSince(started), promptly)
         try assertChildIsGone(pidFile)
         // …and the whole thing reads as "no answer".
         XCTAssertEqual(EnrollmentProbe.reading(from: result), .unknown)
@@ -188,9 +199,9 @@ final class EnrollmentProbeTests: XCTestCase {
         let started = Date()
         let result = EnrollmentProbe.run(
             "/bin/sh", ["-c", "trap '' TERM; echo $$ > \"$0\"; exec sleep 60", pidFile.path],
-            timeout: 1.5)
+            timeout: cutOffAfter)
         XCTAssertEqual(result, .timedOut)
-        XCTAssertLessThan(Date().timeIntervalSince(started), 8)
+        XCTAssertLessThan(Date().timeIntervalSince(started), promptly)
         try assertChildIsGone(pidFile)
     }
 
@@ -216,10 +227,16 @@ final class EnrollmentProbeTests: XCTestCase {
                 EnrollmentProbe.run("/nonexistent/cocore-test-tool", [], timeout: 10), .failedToStart)
         }
         // The read end is closed on the reader's own queue, just after a run
-        // returns; give the last few a moment.
-        usleep(300_000)
+        // returns. Wait for the last few instead of guessing how long a busy
+        // machine takes to get to them.
+        var after = openDescriptors()
+        let settleBy = Date().addingTimeInterval(5)
+        while after > before + 5, Date() < settleBy {
+            usleep(100_000)
+            after = openDescriptors()
+        }
         // 50 runs: a run that kept even one descriptor would show as 50 here.
-        XCTAssertLessThanOrEqual(openDescriptors(), before + 5)
+        XCTAssertLessThanOrEqual(after, before + 5)
     }
 
     /// A child can exit while something it started still holds the pipe open.
@@ -227,9 +244,10 @@ final class EnrollmentProbeTests: XCTestCase {
     func testRunDoesNotWaitForALingeringGrandchild() {
         let started = Date()
         let result = EnrollmentProbe.run(
-            "/bin/sh", ["-c", "echo first; (sleep 8 &); exit 0"], timeout: 10)
+            "/bin/sh", ["-c", "echo first; (sleep 30 &); exit 0"], timeout: 30)
         XCTAssertEqual(result, .exited(status: 0, output: "first\n"))
-        XCTAssertLessThan(Date().timeIntervalSince(started), 6)
+        // Well short of the 30 s the grandchild keeps the pipe open.
+        XCTAssertLessThan(Date().timeIntervalSince(started), promptly)
     }
 
     // MARK: helpers

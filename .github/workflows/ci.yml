@@ -4,6 +4,7 @@
 # `push`: that duplicates `pull_request` when a branch has an open PR).
 # (provider/enclave, provider-shell) ship source-only and need a
 # Mac to build; the Makefile targets for those are no-ops on Linux.
+# provider-shell's unit tests run in the macOS job (apns-build-check).
 #
 # Rust and Node run in one job: `aube run test` runs `cargo test` for
 # cross-lang fixtures (provider/tests/cross_lang_fixture.rs) before workspace
@@ -203,3 +204,34 @@ jobs:
         env:
           COCORE_SKIP_NATIVE_BUILD: "1"
         run: cargo check --locked --features apns --manifest-path provider/Cargo.toml
+
+      # The menu-bar app's unit tests (provider-shell/Tests) ride along here.
+      # The package links AppKit + SwiftUI, so they need a Mac and cannot run in
+      # the Linux job above; before these steps nothing ran them outside a
+      # developer's own machine.
+      #
+      # They share this job instead of getting their own because hosted macOS
+      # runners are scarce: a macOS job can sit in the queue for many minutes
+      # and is cancelled if no runner picks it up, which turns the run red. One
+      # macOS job means one wait, not two.
+      #
+      # `swift test` builds the package in debug and runs every XCTest case. It
+      # needs no signing identity and no secrets, and the package's only
+      # dependency is the in-repo provider/enclave, so nothing is fetched.
+      # Serial on purpose (no --parallel): some tests start real child processes
+      # and count this process's open file descriptors.
+      #
+      # `!cancelled()` so the tests still run when the cargo check above fails:
+      # one failure should not hide the other.
+      - name: Show Swift toolchain
+        if: ${{ !cancelled() }}
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: swift test (provider-shell unit tests)
+        if: ${{ !cancelled() }}
+        # A test that hangs must not hold the runner for the 6-hour default.
+        timeout-minutes: 15
+        working-directory: provider-shell
+        run: swift test
