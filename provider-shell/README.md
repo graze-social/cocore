@@ -81,6 +81,7 @@ For day-to-day work without a Developer ID:
 
 ```bash
 swift build               # type-checks the package
+swift test                # runs the unit tests (CI runs these on every PR)
 swift run CoCoreShell     # launches an unsigned, ad-hoc-signed app
                           #   (no Hardened Runtime, no Secure Enclave;
                           #    use the software P-256 fallback)
