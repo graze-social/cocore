@@ -25,6 +25,7 @@
 import type { OAuthSession } from "@atcute/oauth-node-client";
 import { withRecordType } from "@cocore/sdk/record-type";
 
+import { BSKY_PUBLIC_HOST, bskyPublicGetJson } from "@/lib/bsky-public.server.ts";
 import { bridgeHeaders, cocoreConfig } from "@/lib/cocore-config.ts";
 
 const FRIEND_COLLECTION = "dev.cocore.account.friend";
@@ -412,9 +413,9 @@ export function appviewProfileFieldsForDid(
  *  identity tuple. Backed by `app.bsky.actor.getProfile`'s public
  *  appview — works without authentication and returns DID + handle
  *  for any indexed account. Returns null on any failure (no such
- *  user, transient network, malformed input) so callers can show a
- *  friendly "not found" message without diagnosing the underlying
- *  cause.
+ *  user, transient network, no answer within the time limit,
+ *  malformed input) so callers can show a friendly "not found"
+ *  message without diagnosing the underlying cause.
  *
  *  Used by the /friends search box. Trims whitespace and a leading
  *  `@` so the user can paste either `@alice.bsky.social` or just
@@ -425,26 +426,18 @@ export async function lookupActor(input: string): Promise<ActorLookup | null> {
   // The bsky public appview's getProfile accepts either a handle or
   // a DID via the `actor` query param. We pass through verbatim;
   // any normalization on our side risks breaking did:web identifiers.
-  const url = new URL("https://public.api.bsky.app/xrpc/app.bsky.actor.getProfile");
+  const url = new URL("xrpc/app.bsky.actor.getProfile", BSKY_PUBLIC_HOST);
   url.searchParams.set("actor", cleaned);
-  let res: Response;
-  try {
-    res = await fetch(url, { headers: { accept: "application/json" } });
-  } catch {
-    return null;
-  }
-  if (!res.ok) return null;
-  let body: {
+  // Bounded: an unanswered lookup comes back as null after the time limit,
+  // like any other failure, so it cannot hold a page (or, through
+  // `resolveActorsForDids`, every sibling lookup) open.
+  const body = (await bskyPublicGetJson(url)) as {
     did?: unknown;
     handle?: unknown;
     displayName?: unknown;
     avatar?: unknown;
-  };
-  try {
-    body = (await res.json()) as typeof body;
-  } catch {
-    return null;
-  }
+  } | null;
+  if (body == null || typeof body !== "object") return null;
   if (typeof body.did !== "string" || !body.did.startsWith("did:")) return null;
   if (typeof body.handle !== "string" || body.handle.length === 0) return null;
   return {

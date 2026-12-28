@@ -12,16 +12,55 @@
 //   * appviewProfileFieldsForDid — DID match gating for appview fields
 //   * lookupActor — input normalization + bsky-appview response
 //     shape parsing, with `fetch` mocked at the module level.
+//   * lookupActor / resolveActorsForDids against an upstream that
+//     never answers: the lookup comes back empty at the time limit
+//     and a fan-out is not held open by its one silent member.
 
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
+
+// The real request path, with a short time limit so the never-answers
+// cases take milliseconds rather than the production three seconds.
+const TEST_LIMIT_MS = 100;
+// What "did not hang" means below: far above the limit, so a busy
+// machine does not flake, and far below any wait on the upstream.
+const CEILING_MS = 2_000;
+
+vi.mock("./slow-log.server.ts", () => ({ warnFields: vi.fn() }));
+vi.mock("./bsky-public.server.ts", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./bsky-public.server.ts")>();
+  return {
+    ...actual,
+    bskyPublicGetJson: (url: URL) => actual.bskyPublicGetJson(url, TEST_LIMIT_MS),
+  };
+});
 
 import {
   appviewProfileFieldsForDid,
   lookupActor,
   parseRkeyFromUri,
+  resolveActorsForDids,
   rowToFriend,
 } from "./friends.server.ts";
+
+/** A `fetch` that behaves like the real one against an upstream that
+ *  accepted the request and then said nothing: it settles only when the
+ *  caller's abort signal fires, and then rejects with the signal's reason. */
+function neverAnswers(init: RequestInit | undefined): Promise<Response> {
+  return new Promise((_resolve, reject) => {
+    const signal = init?.signal;
+    if (!signal) return; // no signal: pending forever, as it was before the limit
+    if (signal.aborted) return reject(signal.reason);
+    signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+  });
+}
+
+function profileAnswer(did: string, handle: string): Response {
+  return {
+    ok: true,
+    json: async () => ({ did, handle, displayName: handle.split(".")[0], avatar: null }),
+  } as unknown as Response;
+}
 
 describe("parseRkeyFromUri", () => {
   test("extracts the rkey segment from an at:// record URI", () => {
@@ -234,5 +273,118 @@ describe("lookupActor", () => {
       json: async () => ({ did: "not-a-did", handle: "alice.bsky.social" }),
     }) as unknown as typeof fetch;
     assert.equal(await lookupActor("alice.bsky.social"), null);
+  });
+
+  test("returns null when the body is not an object", async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => "did:plc:alice",
+    }) as unknown as typeof fetch;
+    assert.equal(await lookupActor("alice.bsky.social"), null);
+  });
+
+  test("returns null at the time limit when the upstream never answers", async () => {
+    const fetchMock = vi.fn((_url: URL, init?: RequestInit) => neverAnswers(init));
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    const t0 = performance.now();
+    const out = await lookupActor("alice.bsky.social");
+    const ms = performance.now() - t0;
+
+    assert.equal(out, null);
+    assert.equal(fetchMock.mock.calls.length, 1);
+    assert.ok(ms < CEILING_MS, `waited on the unanswered lookup (${ms.toFixed(0)}ms)`);
+  });
+});
+
+describe("resolveActorsForDids", () => {
+  let originalFetch: typeof fetch;
+
+  beforeEach(() => {
+    originalFetch = globalThis.fetch;
+  });
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    vi.clearAllMocks();
+  });
+
+  const actorOf = (url: URL) => url.searchParams.get("actor") ?? "";
+
+  test("resolves each distinct DID once and skips empty entries", async () => {
+    const fetchMock = vi.fn(async (url: URL) => {
+      const did = actorOf(url);
+      return profileAnswer(did, `${did.slice("did:plc:".length)}.example`);
+    });
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    const out = await resolveActorsForDids(["did:plc:alice", "did:plc:bob", "did:plc:alice", ""]);
+
+    assert.deepEqual([...out.keys()].sort(), ["did:plc:alice", "did:plc:bob"]);
+    assert.deepEqual(out.get("did:plc:alice"), {
+      handle: "alice.example",
+      displayName: "alice",
+      avatarUrl: null,
+    });
+    assert.equal(fetchMock.mock.calls.length, 2);
+  });
+
+  test("a DID that does not resolve maps to all-null fields", async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 400,
+      json: async () => ({}),
+    }) as unknown as typeof fetch;
+    const out = await resolveActorsForDids(["did:plc:ghost"]);
+    assert.deepEqual(out.get("did:plc:ghost"), {
+      handle: null,
+      displayName: null,
+      avatarUrl: null,
+    });
+  });
+
+  test("one lookup that never answers does not hold back the others", async () => {
+    // Three people on a page; bsky answers for two and goes quiet on the
+    // third. The page must get the two, promptly, and a blank for the third.
+    const asked: string[] = [];
+    const fetchMock = vi.fn((url: URL, init?: RequestInit) => {
+      const did = actorOf(url);
+      asked.push(did);
+      if (did === "did:plc:quiet") return neverAnswers(init);
+      return Promise.resolve(profileAnswer(did, `${did.slice("did:plc:".length)}.example`));
+    });
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    const t0 = performance.now();
+    const out = await resolveActorsForDids(["did:plc:alice", "did:plc:quiet", "did:plc:bob"]);
+    const ms = performance.now() - t0;
+
+    assert.ok(ms < CEILING_MS, `the fan-out waited on the silent lookup (${ms.toFixed(0)}ms)`);
+    assert.deepEqual(asked.toSorted(), ["did:plc:alice", "did:plc:bob", "did:plc:quiet"]);
+    assert.equal(out.get("did:plc:alice")?.handle, "alice.example");
+    assert.equal(out.get("did:plc:bob")?.handle, "bob.example");
+    assert.deepEqual(out.get("did:plc:quiet"), {
+      handle: null,
+      displayName: null,
+      avatarUrl: null,
+    });
+  });
+
+  test("every lookup going quiet still returns, with a blank for each", async () => {
+    const fetchMock = vi.fn((_url: URL, init?: RequestInit) => neverAnswers(init));
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    const dids = ["did:plc:a", "did:plc:b", "did:plc:c", "did:plc:d"];
+    const t0 = performance.now();
+    const out = await resolveActorsForDids(dids);
+    const ms = performance.now() - t0;
+
+    // In parallel, so one limit in all rather than one per person.
+    assert.ok(ms < CEILING_MS, `waited on the silent lookups (${ms.toFixed(0)}ms)`);
+    assert.equal(out.size, 4);
+    for (const did of dids) {
+      assert.deepEqual(out.get(did), { handle: null, displayName: null, avatarUrl: null });
+    }
+    assert.equal(fetchMock.mock.calls.length, 4);
   });
 });
