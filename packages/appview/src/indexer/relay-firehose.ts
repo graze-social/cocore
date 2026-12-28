@@ -146,6 +146,12 @@ export interface RelayFirehoseOpts {
    *  relay's event time. Used to compare this transport against the
    *  Jetstream intake while that runs in shadow mode. */
   onRecord?: (rec: IndexedRecord, eventTimeMs: number) => void;
+  /** Called with the DID of every `#account` event. The event is the
+   *  relay's unsigned word about its own copy of the account, so it is
+   *  passed on only as a prompt to ask the account's PDS (see
+   *  account-status.ts). It must return quickly: the relay sends the
+   *  account events of every repo on the network. */
+  onAccount?: (did: string) => void;
 }
 
 export class RelayFirehose {
@@ -195,9 +201,7 @@ export class RelayFirehose {
           }
           await opts.out.dispatch(rec);
         }
-        // Ignore #identity, #account, #sync, and tombstones for
-        // now. M11.5: emit a deletion event into the cocore
-        // Firehose so the AppView's store can prune.
+        // #identity, #account and #sync events are not indexed.
         const seq = (evt as { seq?: number }).seq;
         if (typeof seq === "number") lastCursor = seq;
         // Liveness: any consumed event (any collection) proves the feed is
@@ -207,6 +211,7 @@ export class RelayFirehose {
         if (++this.eventCount % LIVENESS_SAMPLE_EVERY === 0) {
           record(runtime, Metric.increment(metrics.relayEvents));
         }
+        if (evt.event === "account") opts.onAccount?.(evt.did);
       },
       onError: (err: Error) => {
         // A subscription-level error means the upstream connection

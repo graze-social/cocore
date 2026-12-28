@@ -45,6 +45,54 @@ gap. The cursor never moves past a record that is still being verified, and a
 reconnect rewinds five seconds, so a restart or a slow PDS replays records
 rather than dropping them.
 
+## Accounts
+
+Both transports also carry account events: an account was deleted, taken
+down, suspended or deactivated, or is active again. The index follows them,
+so it stops serving the records of an account its PDS no longer serves.
+
+An account event is not signed on either transport, and it reports the
+status at whichever host emitted it: a relay that takes an account down says
+so while the account's PDS still serves it. So the event is only a hint to
+go and look, and what it claims is never used. For an account the index
+holds rows for, the AppView resolves the account's DID document, asks the
+PDS named there for `com.atproto.sync.getRepoStatus`, and acts on that
+answer:
+
+| The PDS says                                | The index                                            |
+| ------------------------------------------- | ---------------------------------------------------- |
+| `active`                                    | serves the account's rows (set-aside rows come back) |
+| `deactivated`, `suspended` or `takendown`   | sets the rows aside: kept, served by no read         |
+| `deleted`, or it has no such repo           | deletes every row the account owns                   |
+| anything else, or the PDS cannot be reached | changes nothing (retried for about 23 minutes)       |
+
+The middle three can be undone at the PDS, and moving an account between
+PDSes passes through `deactivated`. Nothing in the AppView can re-read a
+whole repo, so those rows are set aside rather than deleted and come back
+when the PDS says `active`. Records that arrive for a set-aside account are
+set aside too. A deletion removes the rows the account owns. Records other
+accounts wrote that mention it, such as the exchange's settlements, stay.
+Set-aside accounts are asked again every six hours, so a missed "active
+again" event is caught late rather than never.
+
+A forged or mistaken event costs one request to a PDS and changes nothing.
+An event for an account the index holds nothing for costs nothing.
+
+This check is weaker than a record proof. A record proof is signed with the
+account's key and verifies offline. Hosting status has no signed form in the
+protocol, so the answer is the PDS's unsigned word, trusted because it came
+over TLS from the host the DID document names. Whoever controls that host,
+or its DNS and certificate, can make the index drop an account's rows.
+Whoever controls only Jetstream or the relay cannot.
+
+The exchange resolves a receipt's job, payment authorization and
+attestation from the index, then from the PDS. Set-aside and deleted rows
+are in neither while the account is inactive, so a receipt that has not
+settled waits. Once the account is active again the reconcile loop settles
+it, if the payment authorization has not expired by then and the receipt is
+still among the newest the loop scans (`COCORE_RECONCILE_BATCH_SIZE`). If
+the account was deleted it never settles.
+
 ## Checking it
 
 ```bash
@@ -66,9 +114,14 @@ curl -s https://appview.cocore.dev/xrpc/dev.cocore.admin.pipelineState | jq .int
   Jetstream intake fetched them. That is expected and the index ends in the
   same state, because the intake only ever indexes the version the author's
   repo currently holds.
+- `accounts.setAside`, `accounts.restored` and `accounts.purged` count
+  account checks that changed the index. `accounts.inactiveAccounts` is how
+  many accounts have rows set aside right now. `accounts.dropped` counts
+  checks given up on because the PDS stayed unreachable, with the account's
+  rows left as they were. Each also writes a line naming the account.
 
-The same numbers are exported as the `cocore.intake.records` and
-`cocore.intake.compare` counters.
+The same numbers are exported as the `cocore.intake.records`,
+`cocore.intake.compare` and `cocore.intake.accounts` counters.
 
 ## Switching
 

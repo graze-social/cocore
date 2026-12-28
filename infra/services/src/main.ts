@@ -27,7 +27,13 @@ import { HttpRouter } from "@effect/platform";
 import { Config, Duration, Effect, Metric, Option, Redacted, Schedule } from "effect";
 
 import { Firehose, type IndexedRecord } from "@cocore/sdk";
-import { Indexer, IntakeCompare, JetstreamIntake, RelayFirehose } from "@cocore/appview/indexer";
+import {
+  AccountFollower,
+  Indexer,
+  IntakeCompare,
+  JetstreamIntake,
+  RelayFirehose,
+} from "@cocore/appview/indexer";
 import { Store } from "@cocore/appview/store";
 import { buildAppviewSplit } from "@cocore/appview/api";
 import { AccountStore } from "@cocore/appview/account-store";
@@ -389,6 +395,18 @@ async function main() {
   const indexer = new Indexer(store);
   indexer.subscribe(firehose);
 
+  // 1'. Account standing. Whichever transport feeds the indexer also hands
+  //     over the DID of every `#account` event it sees. Such an event is an
+  //     unsigned hint, so the follower asks the account's own PDS and acts on
+  //     that answer: an inactive account's rows are set aside, a deleted
+  //     account's rows are removed, and rows set aside come back when the
+  //     PDS says the account is active again. It also resumes any check a
+  //     previous run left unfinished.
+  const accounts = new AccountFollower({ store });
+  accounts.subscribe(firehose);
+  accounts.start();
+  shutdown.onStop("account follower", () => accounts.stop());
+
   // 1a. Relay subscription. The AT Protocol firehose at
   //     `wss://bsky.network` mirrors every PDS commit from
   //     subscribed PDSes (including porcini, which hosts most
@@ -418,6 +436,7 @@ async function main() {
       unauthenticatedCommits: RELAY_UNAUTHENTICATED,
       ...(initialCursor !== undefined ? { initialCursor } : {}),
       ...(intakeCompare ? { onRecord: (rec, at) => intakeCompare.seen("relay", rec, at) } : {}),
+      onAccount: (did) => accounts.hint(did),
       setCursor: async (cursor: number) => {
         // Best-effort: cursor persistence on every event would dwarf
         // the actual indexing work. The runner debounces internally.
@@ -453,7 +472,10 @@ async function main() {
     })();
     jetstream = new JetstreamIntake({
       services: JETSTREAM_SERVICES,
-      ...(INTAKE_MODE === "jetstream" ? { out: firehose } : {}),
+      // In shadow mode the relay feeds the index, account events included.
+      ...(INTAKE_MODE === "jetstream"
+        ? { out: firehose, onAccount: (did: string) => accounts.hint(did) }
+        : {}),
       ...(intakeCompare
         ? {
             onRecord: (rec, at) => intakeCompare.seen("jetstream", rec, at),
@@ -1067,6 +1089,9 @@ async function main() {
             mode: INTAKE_MODE,
             jetstream: jetstream ? { ...jetstream.getLiveness(), ...jetstream.getStats() } : null,
             compare: intakeCompare ? intakeCompare.snapshot() : null,
+            // Account-status checks: what the PDSes answered and what that
+            // did to the index.
+            accounts: accounts.getStats(),
           },
           // Quick at-a-glance counters across the ring buffer: helps operators
           // see "are we mostly resolve-failing, or mostly settling, or mostly

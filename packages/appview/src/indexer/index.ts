@@ -23,6 +23,7 @@ import { validateIngest } from "./validate-ingest.ts";
 export { RelayFirehose, type RelayFirehoseOpts } from "./relay-firehose.ts";
 export { JetstreamIntake, type JetstreamIntakeOpts } from "./jetstream-intake.ts";
 export { IntakeCompare } from "./intake-compare.ts";
+export { AccountFollower } from "./account-status.ts";
 
 /** Accept any cocore-namespaced record, not just compute.*. Account
  *  collections (profile, tokenGrant, friend, tokenPatronage) are

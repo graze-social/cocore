@@ -276,30 +276,148 @@ CREATE TABLE IF NOT EXISTS cursor (
   k TEXT PRIMARY KEY,
   v TEXT NOT NULL
 );
+
+-- Rows of accounts that are inactive at their PDS (deactivated, suspended,
+-- taken down). No read in this file looks here, so nothing of such an
+-- account is served; the rows move back when its PDS says it is active
+-- again, and are deleted when its PDS says the account is deleted. Same
+-- columns as records, and indexed_at travels with the row.
+CREATE TABLE IF NOT EXISTS records_set_aside (
+  uri TEXT PRIMARY KEY,
+  cid TEXT NOT NULL,
+  collection TEXT NOT NULL,
+  repo TEXT NOT NULL,
+  rkey TEXT NOT NULL,
+  body TEXT NOT NULL,
+  indexed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS records_set_aside_repo_idx ON records_set_aside(repo);
+
+-- One row per account whose rows are set aside, with the status its PDS
+-- gave. While an account is listed here, upsert writes its rows to
+-- records_set_aside.
+CREATE TABLE IF NOT EXISTS inactive_repos (
+  did TEXT PRIMARY KEY,
+  status TEXT NOT NULL,
+  since TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Accounts whose status still has to be asked of their PDS. Kept on disk so
+-- a check that is waiting on an unreachable PDS survives a restart.
+CREATE TABLE IF NOT EXISTS account_checks (
+  did TEXT PRIMARY KEY,
+  queued_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
 `;
 
-export class Store {
-  readonly db: DB;
-  private upsertStmt;
-  private deleteStmt;
-  private getStmt;
-  private getByCollectionStmt;
-  private existingVersionStmt;
-  private guardedUpsertTxn;
+const RECORD_COLUMNS = "uri, cid, collection, repo, rkey, body, indexed_at";
 
-  constructor(path: string) {
-    this.db = new Database(path);
-    this.db.pragma("journal_mode = WAL");
-    this.db.exec(SCHEMA);
-    this.upsertStmt = this.db.prepare(
-      `INSERT INTO records (uri, cid, collection, repo, rkey, body)
+/** The two statements an upsert needs, for one of the two record tables. */
+function prepareWriter(db: DB, table: "records" | "records_set_aside") {
+  const upsert = db.prepare(
+    `INSERT INTO ${table} (uri, cid, collection, repo, rkey, body)
        VALUES (@uri, @cid, @collection, @repo, @rkey, @body)
        ON CONFLICT(uri) DO UPDATE SET
          cid = excluded.cid,
          body = excluded.body,
          indexed_at = CURRENT_TIMESTAMP`,
-    );
+  );
+  const existingVersion = db.prepare(
+    `SELECT json_extract(body, '$.createdAt') AS createdAt FROM ${table} WHERE uri = ?`,
+  );
+  // Version-guarded write as ONE atomic step. We compare timestamps in JS
+  // (see isStaleVersion) rather than in the SQL `ON CONFLICT … WHERE` clause
+  // because the provider agent serializes `createdAt` at sub-millisecond
+  // (µs/ns) RFC3339 precision, which SQLite's date functions can't compare
+  // reliably (julianday/strftime cap at ms and return NULL on extra digits).
+  // Keeping the compare in JS means the read + conditional write straddle two
+  // statements, so wrap them in an IMMEDIATE transaction: it takes the write
+  // lock up front, so a second writer (a future multi-process AppView sharing
+  // this WAL database) can't land between the check and the write and defeat
+  // the guard.
+  const guardedUpsert = db.transaction((incoming: string, params: Record<string, unknown>) => {
+    const row = existingVersion.get(params["uri"]) as { createdAt: string | null } | undefined;
+    const existing = row?.createdAt ?? null;
+    if (existing !== null && isStaleVersion(incoming, existing)) return;
+    upsert.run(params);
+  });
+  return { upsert, guardedUpsert };
+}
+
+/** Moves up to a limit of one repo's rows from one record table to the
+ *  other, in one transaction, and returns how many left `from`. */
+function prepareMover(
+  db: DB,
+  from: "records" | "records_set_aside",
+  to: "records" | "records_set_aside",
+  onConflict: "REPLACE" | "IGNORE",
+): (did: string, limit: number) => number {
+  // `WHERE repo = ? ORDER BY rowid` walks the repo index in order, so both
+  // statements pick the same rows, and neither sorts the repo to find them.
+  const copy = db.prepare(
+    `INSERT OR ${onConflict} INTO ${to} (${RECORD_COLUMNS})
+       SELECT ${RECORD_COLUMNS} FROM ${from} WHERE repo = ? ORDER BY rowid LIMIT ?`,
+  );
+  const remove = db.prepare(
+    `DELETE FROM ${from} WHERE rowid IN
+       (SELECT rowid FROM ${from} WHERE repo = ? ORDER BY rowid LIMIT ?)`,
+  );
+  const move = db.transaction((did: string, limit: number) => {
+    copy.run(did, limit);
+    return remove.run(did, limit).changes;
+  });
+  return (did, limit) => move.immediate(did, limit);
+}
+
+export class Store {
+  readonly db: DB;
+  /** Writes for an account in good standing: the table every read uses. */
+  private served;
+  /** Writes for an account that is inactive at its PDS. */
+  private setAside;
+  private inactiveStatusStmt;
+  private hasServedRowStmt;
+  private moveAside;
+  private moveBack;
+  private writeAside;
+  private deleteStmt;
+  private deleteSetAsideStmt;
+  private getStmt;
+  private getByCollectionStmt;
+
+  constructor(path: string) {
+    this.db = new Database(path);
+    this.db.pragma("journal_mode = WAL");
+    this.db.exec(SCHEMA);
+    this.served = prepareWriter(this.db, "records");
+    this.setAside = prepareWriter(this.db, "records_set_aside");
+    this.inactiveStatusStmt = this.db.prepare(`SELECT status FROM inactive_repos WHERE did = ?`);
+    this.hasServedRowStmt = this.db.prepare(`SELECT 1 FROM records WHERE repo = ? LIMIT 1`);
+    // A URI is in one of the two tables at a time (see writeAside below), so
+    // a move meets no copy of a row at the other end. The conflict clauses
+    // only decide what happens to a row some earlier fault left behind, and
+    // in both directions the copy in the served table is the later write.
+    this.moveAside = prepareMover(this.db, "records", "records_set_aside", "REPLACE");
+    this.moveBack = prepareMover(this.db, "records_set_aside", "records", "IGNORE");
     this.deleteStmt = this.db.prepare(`DELETE FROM records WHERE uri = ?`);
+    this.deleteSetAsideStmt = this.db.prepare(`DELETE FROM records_set_aside WHERE uri = ?`);
+    // A write for an inactive account. Its rows may still be on their way to
+    // the set-aside table, or on their way back, a batch at a time. The
+    // served copy of this one URI is brought over first, so the version
+    // guard compares against it and a later batch cannot put an older copy
+    // on top of what is written here.
+    const takeAside = this.db.prepare(
+      `INSERT OR IGNORE INTO records_set_aside (${RECORD_COLUMNS})
+         SELECT ${RECORD_COLUMNS} FROM records WHERE uri = ?`,
+    );
+    this.writeAside = this.db.transaction(
+      (incoming: string | null, params: Record<string, unknown>) => {
+        takeAside.run(params["uri"]);
+        this.deleteStmt.run(params["uri"]);
+        if (incoming === null) this.setAside.upsert.run(params);
+        else this.setAside.guardedUpsert(incoming, params);
+      },
+    );
     this.getStmt = this.db.prepare(
       `SELECT uri, cid, collection, repo, rkey, body, indexed_at as indexedAt
        FROM records WHERE uri = ?`,
@@ -309,38 +427,17 @@ export class Store {
        FROM records WHERE collection = ?
        ORDER BY indexed_at DESC LIMIT ?`,
     );
-    this.existingVersionStmt = this.db.prepare(
-      `SELECT json_extract(body, '$.createdAt') AS createdAt FROM records WHERE uri = ?`,
-    );
-    // Version-guarded write as ONE atomic step. We compare timestamps in JS
-    // (see isStaleVersion) rather than in the SQL `ON CONFLICT … WHERE` clause
-    // because the provider agent serializes `createdAt` at sub-millisecond
-    // (µs/ns) RFC3339 precision, which SQLite's date functions can't compare
-    // reliably (julianday/strftime cap at ms and return NULL on extra digits).
-    // Keeping the compare in JS means the read + conditional write straddle two
-    // statements, so wrap them in an IMMEDIATE transaction: it takes the write
-    // lock up front, so a second writer (a future multi-process AppView sharing
-    // this WAL database) can't land between the check and the write and defeat
-    // the guard.
-    this.guardedUpsertTxn = this.db.transaction(
-      (incoming: string, params: Record<string, unknown>) => {
-        const row = this.existingVersionStmt.get(params["uri"]) as
-          | { createdAt: string | null }
-          | undefined;
-        const existing = row?.createdAt ?? null;
-        if (existing !== null && isStaleVersion(incoming, existing)) return;
-        this.upsertStmt.run(params);
-      },
-    );
   }
 
   /** Drop the indexed copy of a record. Mirrors a PDS deleteRecord
    *  call so the AppView's dashboards stop showing a record the
    *  user just removed from their repo. Returns true if a row was
-   *  deleted. */
+   *  deleted. A copy that is set aside goes too, so it cannot come back
+   *  when its account does. */
   delete(uri: string): boolean {
-    const r = this.deleteStmt.run(uri);
-    return r.changes > 0;
+    const served = this.deleteStmt.run(uri).changes;
+    const setAside = this.deleteSetAsideStmt.run(uri).changes;
+    return served + setAside > 0;
   }
 
   /** Hard-delete every row tied to a single DID. "Tied" means:
@@ -359,7 +456,110 @@ export class Store {
               OR json_extract(body, '$.provider') = ?`,
       )
       .run(did, did, did);
-    return r.changes;
+    // Rows of this DID that are set aside would otherwise return with the
+    // account, after their owner asked for them to be wiped.
+    const aside = this.db.prepare(`DELETE FROM records_set_aside WHERE repo = ?`).run(did);
+    return r.changes + aside.changes;
+  }
+
+  // ---- account standing ---------------------------------------------------
+  //
+  // The index follows an account's hosting status at its own PDS (see
+  // indexer/account-status.ts, which is the only caller). Moving or deleting
+  // a busy provider's rows in one statement holds the event loop for about a
+  // second (measured: 150k rows), so each step below takes a row limit and
+  // the caller repeats it, yielding in between, until it returns 0.
+
+  /** True when the index holds anything for this account: rows that are
+   *  served, or rows that are set aside. Account events arrive for every
+   *  repo on the network; this is how the rest are ignored. */
+  tracksRepo(did: string): boolean {
+    if (this.inactiveStatusStmt.get(did) !== undefined) return true;
+    return this.hasServedRowStmt.get(did) !== undefined;
+  }
+
+  /** The status the account's PDS gave when its rows were set aside, or
+   *  null for an account that is served normally. */
+  inactiveStatus(did: string): string | null {
+    const row = this.inactiveStatusStmt.get(did) as { status: string } | undefined;
+    return row?.status ?? null;
+  }
+
+  /** Every account whose rows are set aside. */
+  inactiveRepos(): string[] {
+    const rows = this.db.prepare(`SELECT did FROM inactive_repos ORDER BY did`).all() as Array<{
+      did: string;
+    }>;
+    return rows.map((r) => r.did);
+  }
+
+  /** Start setting an account's rows aside. From here on `upsert` writes
+   *  this account's rows to the set-aside table. `since` keeps the time of
+   *  the first mark, so a change from one inactive status to another does
+   *  not make the account look newly gone. */
+  markRepoInactive(did: string, status: string): void {
+    this.db
+      .prepare(
+        `INSERT INTO inactive_repos (did, status) VALUES (?, ?)
+           ON CONFLICT(did) DO UPDATE SET status = excluded.status`,
+      )
+      .run(did, status);
+  }
+
+  /** The account is served normally again (or is gone). Call it in the same
+   *  synchronous step as the `restoreRows` / `purgeRepoRows` that returned
+   *  0: a write that lands between the two would be set aside with nothing
+   *  left to bring it back. */
+  clearRepoInactive(did: string): void {
+    this.db.prepare(`DELETE FROM inactive_repos WHERE did = ?`).run(did);
+  }
+
+  /** Move up to `limit` of an account's served rows to the set-aside table.
+   *  Returns how many moved. */
+  setAsideRows(did: string, limit: number): number {
+    return this.moveAside(did, limit);
+  }
+
+  /** Move up to `limit` of an account's set-aside rows back to the served
+   *  table. Returns how many left the set-aside table. */
+  restoreRows(did: string, limit: number): number {
+    return this.moveBack(did, limit);
+  }
+
+  /** Delete up to `limit` rows this account owns: served rows first, then
+   *  rows set aside. Unlike `purgeForDid` this touches nobody else's
+   *  records: a receipt in a provider's repo that names a deleted requester
+   *  still exists at that provider's PDS, so it stays. Returns how many
+   *  rows were deleted. */
+  purgeRepoRows(did: string, limit: number): number {
+    for (const table of ["records", "records_set_aside"] as const) {
+      const r = this.db
+        .prepare(
+          `DELETE FROM ${table} WHERE rowid IN
+             (SELECT rowid FROM ${table} WHERE repo = ? ORDER BY rowid LIMIT ?)`,
+        )
+        .run(did, limit);
+      if (r.changes > 0) return r.changes;
+    }
+    return 0;
+  }
+
+  /** Remember that this account's status has to be asked of its PDS. */
+  queueAccountCheck(did: string): void {
+    this.db.prepare(`INSERT OR IGNORE INTO account_checks (did) VALUES (?)`).run(did);
+  }
+
+  /** The check finished, whatever it found. */
+  clearAccountCheck(did: string): void {
+    this.db.prepare(`DELETE FROM account_checks WHERE did = ?`).run(did);
+  }
+
+  /** Accounts with a status check still owed, oldest first. */
+  pendingAccountChecks(): string[] {
+    const rows = this.db
+      .prepare(`SELECT did FROM account_checks ORDER BY queued_at, did`)
+      .all() as Array<{ did: string }>;
+    return rows.map((r) => r.did);
   }
 
   /** DIDs the viewer has friended — the `subject` of every
@@ -419,13 +619,21 @@ export class Store {
       body: JSON.stringify(rec.body),
     };
     const incoming = bodyCreatedAt(rec.body);
-    if (incoming === null) {
-      // No version to compare — plain last-writer-wins, no read needed.
-      this.upsertStmt.run(params);
+    // An account that is inactive at its PDS is not served. Whatever arrives
+    // for it meanwhile (a replayed commit, or a new one whose reactivation
+    // has not been confirmed yet) joins its other rows in the set-aside
+    // table and comes back with them.
+    if (this.inactiveStatusStmt.get(rec.repo) !== undefined) {
+      this.writeAside.immediate(incoming, params);
       return;
     }
-    // Versioned record — guard the write atomically (see guardedUpsertTxn).
-    this.guardedUpsertTxn.immediate(incoming, params);
+    if (incoming === null) {
+      // No version to compare — plain last-writer-wins, no read needed.
+      this.served.upsert.run(params);
+      return;
+    }
+    // Versioned record — guard the write atomically (see prepareWriter).
+    this.served.guardedUpsert.immediate(incoming, params);
   }
 
   get(uri: string): IndexedRecord | null {
