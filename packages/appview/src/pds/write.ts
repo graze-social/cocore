@@ -18,6 +18,10 @@
 //
 // Only `dev.cocore.*` collections are writable.
 //
+// A write the PDS accepts is applied to this AppView's own index before the
+// response goes out: a create or update is indexed, a delete drops the row.
+// The wire intake carries the same change later and is the backstop.
+//
 // These are an @effect/platform HttpRouter: each route is an Effect that
 // returns an HttpServerResponse. `buildPdsRouter` exposes the CANONICAL
 // `/pds/*` paths and the parent re-adds the `/api/*` alias via
@@ -34,6 +38,7 @@ import { timingSafeEqual } from "node:crypto";
 import { HttpRouter, HttpServerRequest, type HttpServerResponse } from "@effect/platform";
 import { Effect, Metric } from "effect";
 import { logWarn, makeRuntime, metrics, record } from "@cocore/o11y";
+import type { RecordDeletion } from "@cocore/sdk";
 import { withRecordType } from "@cocore/sdk/record-type";
 
 import type { AccountStore } from "../operational/account-store.ts";
@@ -43,15 +48,26 @@ import {
   restoreSession,
 } from "../auth/oauth-client.ts";
 import { bearer, err, header, jsonBody, ok, searchParams } from "../api/http-app.ts";
+import type { FirehoseEvent } from "../indexer/index.ts";
 
 const COLLECTION_PREFIX = "dev.cocore.";
+
+/** The index this AppView serves its reads from, as far as a write needs it.
+ *  The `Indexer` is one: `ingest` validates a record exactly as the wire
+ *  intake does before storing it, and `remove` drops a deleted record's row. */
+export interface WriteIndex {
+  ingest(ev: FirehoseEvent): boolean;
+  remove(del: RecordDeletion): boolean;
+}
 
 export interface PdsWriteContext {
   accounts: AccountStore;
   oauth: AppviewOAuthClient;
-  /** Bridge base URL for the best-effort AppView-cache mirror. When unset,
-   *  writes still land on the PDS and the firehose catches up. */
-  bridgeUrl?: string;
+  /** This AppView's own index. A write the PDS accepts is applied to it
+   *  before the response goes out, so a read that follows the write sees it
+   *  without waiting for the wire intake. When unset, writes still land on
+   *  the PDS and the intake catches up. */
+  index?: WriteIndex;
 }
 
 // ---- small helpers --------------------------------------------------
@@ -76,28 +92,44 @@ function rkeyFromUri(uri: string): string {
   return parts[parts.length - 1] ?? "";
 }
 
-// Module o11y runtime (no-op until OTLP is configured) so the otherwise
-// fire-and-forget mirror can emit a failure metric/log instead of vanishing.
-const mirrorRuntime = makeRuntime({ serviceName: "cocore-appview" });
+// Module o11y runtime (no-op until OTLP is configured), so a write the index
+// could not take emits a metric and a log line instead of vanishing.
+const indexRuntime = makeRuntime({ serviceName: "cocore-appview" });
 
-const MIRROR_ATTEMPTS = 3;
-const MIRROR_BACKOFF_MS = [200, 500];
+// The write routes used to tell the index about a write by POSTing to the
+// bridge's `dev.cocore.bridge.publish` / `.unpublish` routes, with no
+// credentials. Those routes have required the internal API key since the
+// 2026-07 hardening, so every such call was answered 401. For a create or
+// an update the wire intake indexed the record a moment later anyway. For a
+// delete nothing did: the intake ignored deletes, the refusal was never
+// looked at, and the row stayed in the index for good. The index is this
+// AppView's own store, one call away, so the write path now updates it
+// directly: there is no request left to refuse.
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((r) => {
-    const t = setTimeout(r, ms);
-    if (typeof t.unref === "function") t.unref();
-  });
+/** Count and log a write the index could not take. The record is already on
+ *  (or gone from) the PDS, so the write itself succeeded and the caller is
+ *  told so; the wire intake is what brings the index back in line. */
+function reportIndexFailure(
+  op: "publish" | "unpublish",
+  args: { collection: string; repo: string },
+  cause: unknown,
+): void {
+  record(indexRuntime, Metric.increment(metrics.mirrorFailed));
+  record(
+    indexRuntime,
+    logWarn(`appview index ${op} failed; relying on the wire intake`, {
+      collection: args.collection,
+      repo: args.repo,
+      error: cause instanceof Error ? cause.message : String(cause),
+    }),
+  );
 }
 
-/** Best-effort AppView→bridge mirror. Still fire-and-forget (the relay is the
- *  durable backstop and a write must never block on it), but now RETRIED and
- *  OBSERVABLE: a transient bridge blip no longer silently drops the index
- *  hint on the first try, and a sustained failure increments
- *  `cocore.mirror.failed` + logs — turning the previously-invisible gap that
- *  helped strand records in 2026-06 into a signal. */
-function mirrorPublish(
-  bridgeUrl: string | undefined,
+/** Index a record the PDS just accepted. Never throws: the PDS write has
+ *  already happened and must be reported as the success it is. Shared with
+ *  the inference dispatch route, which writes job records the same way. */
+export function indexPublish(
+  index: WriteIndex | undefined,
   args: {
     uri: string;
     cid: string;
@@ -106,52 +138,30 @@ function mirrorPublish(
     record: Record<string, unknown>;
   },
 ): void {
-  if (!bridgeUrl) return;
-  const url = `${bridgeUrl.replace(/\/$/, "")}/xrpc/dev.cocore.bridge.publish`;
-  const body = JSON.stringify({
-    uri: args.uri,
-    cid: args.cid,
-    collection: args.collection,
-    repo: args.repo,
-    rkey: rkeyFromUri(args.uri),
-    body: args.record,
-  });
-  void (async () => {
-    for (let attempt = 0; attempt < MIRROR_ATTEMPTS; attempt++) {
-      try {
-        const r = await fetch(url, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body,
-        });
-        if (r.ok) return;
-      } catch {
-        /* retry below */
-      }
-      if (attempt < MIRROR_ATTEMPTS - 1) await sleep(MIRROR_BACKOFF_MS[attempt] ?? 500);
-    }
-    // Every attempt failed. The record is on the PDS; the relay backstop is
-    // now the only path that will index it — make that fact loud.
-    record(mirrorRuntime, Metric.increment(metrics.mirrorFailed));
-    record(
-      mirrorRuntime,
-      logWarn("appview→bridge mirror publish failed; relying on relay backstop", {
-        collection: args.collection,
-        repo: args.repo,
-      }),
-    );
-  })();
+  if (!index) return;
+  try {
+    index.ingest({
+      uri: args.uri,
+      cid: args.cid,
+      collection: args.collection,
+      repo: args.repo,
+      rkey: rkeyFromUri(args.uri),
+      record: args.record,
+    });
+  } catch (e) {
+    reportIndexFailure("publish", args, e);
+  }
 }
 
-function mirrorUnpublish(bridgeUrl: string | undefined, uri: string): void {
-  if (!bridgeUrl) return;
-  void fetch(`${bridgeUrl.replace(/\/$/, "")}/xrpc/dev.cocore.bridge.unpublish`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ uri }),
-  }).catch(() => {
-    /* swallowed — firehose catches up */
-  });
+/** Drop the indexed row of a record the PDS just deleted (or no longer
+ *  has). Never throws, for the same reason as {@link indexPublish}. */
+function indexUnpublish(index: WriteIndex | undefined, del: RecordDeletion): void {
+  if (!index) return;
+  try {
+    index.remove(del);
+  } catch (e) {
+    reportIndexFailure("unpublish", del, e);
+  }
 }
 
 function isAllowedCollection(c: unknown): c is string {
@@ -333,7 +343,7 @@ async function doCreate(
     cid: string;
     commit?: { cid: string; rev: string };
   };
-  mirrorPublish(ctx.bridgeUrl, {
+  indexPublish(ctx.index, {
     uri: out.uri,
     cid: out.cid,
     collection: a.collection,
@@ -374,7 +384,7 @@ async function doPut(
     });
   }
   const out = (await r.json()) as { uri: string; cid: string };
-  mirrorPublish(ctx.bridgeUrl, {
+  indexPublish(ctx.index, {
     uri: out.uri,
     cid: out.cid,
     collection: a.collection,
@@ -392,6 +402,7 @@ async function doDelete(
   meta: PdsMeta,
 ): Promise<HttpServerResponse.HttpServerResponse> {
   const uri = `at://${did}/${a.collection}/${a.rkey}`;
+  const deletion: RecordDeletion = { uri, collection: a.collection, repo: did, rkey: a.rkey };
   const r = await pdsCall(
     session,
     `/xrpc/com.atproto.repo.deleteRecord`,
@@ -411,7 +422,11 @@ async function doDelete(
     const text = await r.text().catch(() => "");
     // Already-gone collapses to success so the agent's dedup loop moves on.
     if (r.status === 404 || /not.*locate|InvalidSwap|not.*found/i.test(text)) {
-      mirrorUnpublish(ctx.bridgeUrl, uri);
+      // A failed swap says the repo holds a DIFFERENT version at this path,
+      // not nothing: the version the caller named is gone, which is all the
+      // caller asked, but the index row belongs to a record that still
+      // exists and stays.
+      if (!/InvalidSwap/i.test(text)) indexUnpublish(ctx.index, deletion);
       return ok({ uri, alreadyGone: true });
     }
     return err(r.status >= 500 ? 502 : r.status, {
@@ -419,7 +434,7 @@ async function doDelete(
       message: `deleteRecord ${a.collection}: ${text.slice(0, 300)}`,
     });
   }
-  mirrorUnpublish(ctx.bridgeUrl, uri);
+  indexUnpublish(ctx.index, deletion);
   return ok({ uri });
 }
 

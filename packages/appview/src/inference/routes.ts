@@ -35,6 +35,7 @@ import {
 } from "@cocore/sdk/multimodal-envelope";
 
 import { verifyServiceAuthToken } from "../auth/service-auth.ts";
+import { indexPublish, type WriteIndex } from "../pds/write.ts";
 import type { Store } from "../store.ts";
 import { type DispatchInputs, type ProfileForCredit, runDispatch } from "./dispatch.ts";
 
@@ -51,9 +52,10 @@ export interface InferenceContext {
   advisorUrl: string;
   /** Exchange DID stamped onto the paymentAuthorization + job. */
   exchangeDid: string;
-  /** Bridge base URL for the best-effort AppView-cache mirror on the job
-   *  write. When unset, writes still land on the PDS and firehose catches up. */
-  bridgeUrl?: string;
+  /** This AppView's own index, so the job is on the in-app dashboard as soon
+   *  as it is written. When unset, writes still land on the PDS and the wire
+   *  intake catches up. */
+  index?: WriteIndex;
 }
 
 interface DispatchBody {
@@ -220,13 +222,13 @@ function parseDispatch(body: DispatchBody): ParsedDispatch | string {
 }
 
 /** A RecordTransport that writes to the requester's PDS through an
- *  already-restored, DPoP-bound session, mirroring each write to the
- *  bridge so the in-app dashboard sees the job without waiting for the
- *  firehose. Mirrors `doCreate` in pds/write.ts, but returns the
- *  published ref to the SDK rather than writing an HTTP response. */
+ *  already-restored, DPoP-bound session, indexing each write so the in-app
+ *  dashboard sees the job without waiting for the wire intake. Mirrors
+ *  `doCreate` in pds/write.ts, but returns the published ref to the SDK
+ *  rather than writing an HTTP response. */
 function sessionTransport(
   session: RestoredSession,
-  bridgeUrl: string | undefined,
+  index: WriteIndex | undefined,
 ): RecordTransport {
   return {
     async publish<T extends Record<string, unknown>>(args: {
@@ -251,23 +253,13 @@ function sessionTransport(
         );
       }
       const out = (await r.json()) as { uri: string; cid: string };
-      if (bridgeUrl) {
-        const rkey = out.uri.split("/").pop() ?? "";
-        void fetch(`${bridgeUrl.replace(/\/$/, "")}/xrpc/dev.cocore.bridge.publish`, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({
-            uri: out.uri,
-            cid: out.cid,
-            collection: args.collection,
-            repo: args.repo,
-            rkey,
-            body: record,
-          }),
-        }).catch(() => {
-          /* swallowed — cache hint, not a checkpoint */
-        });
-      }
+      indexPublish(index, {
+        uri: out.uri,
+        cid: out.cid,
+        collection: args.collection,
+        repo: args.repo,
+        record,
+      });
       return { uri: out.uri, cid: out.cid };
     },
   };
@@ -335,7 +327,7 @@ export function buildInferenceRouter(ctx: InferenceContext): HttpRouter.HttpRout
           {
             advisorUrl: ctx.advisorUrl,
             exchangeDid: ctx.exchangeDid,
-            transport: sessionTransport(session, ctx.bridgeUrl),
+            transport: sessionTransport(session, ctx.index),
             getProfile: storeProfileFetcher(ctx.store),
           },
         );

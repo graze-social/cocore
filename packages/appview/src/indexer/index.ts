@@ -2,8 +2,9 @@
 //
 // Subscribes to a Firehose (in-process today; com.atproto.sync via
 // @atproto/sync in M5.5) and upserts every dev.cocore.compute.*
-// record into the local SQLite store. The Firehose itself is the
-// seam for the wire transport — see @cocore/sdk/firehose.
+// record into the local SQLite store, and drops the row of every record
+// its author deletes. The Firehose itself is the seam for the wire
+// transport — see @cocore/sdk/firehose.
 //
 // Federation invariant (proved by indexer.federation.test.ts): any
 // two AppView operators subscribed to the same Firehose end up with
@@ -12,7 +13,7 @@
 // they layer on top — but never on whether a given canonical record
 // was indexed.
 
-import type { Firehose, IndexedRecord } from "@cocore/sdk";
+import type { Firehose, IndexedRecord, RecordDeletion } from "@cocore/sdk";
 import { Store } from "../store.ts";
 import { validateIngest } from "./validate-ingest.ts";
 
@@ -78,11 +79,26 @@ export class Indexer {
     return true;
   }
 
-  /** Subscribe to a Firehose. The handler is registered for every
+  /** Drop the indexed copy of a record its author deleted. Returns true only
+   *  when a row was removed. The index is a cache of what each repo holds, so
+   *  a row that outlives its record contradicts the source of truth. A
+   *  deletion carries nothing to validate, but its URI must be the one its
+   *  own repo, collection and rkey spell: a mis-built event must not be able
+   *  to evict a row from somebody else's repo. */
+  remove(del: RecordDeletion): boolean {
+    if (!isCocoreCollection(del.collection)) return false;
+    if (del.uri !== `at://${del.repo}/${del.collection}/${del.rkey}`) {
+      console.error(`indexer: ignored deletion of ${del.uri}: uri does not match its repo and key`);
+      return false;
+    }
+    return this.store.delete(del.uri);
+  }
+
+  /** Subscribe to a Firehose. The handlers are registered for every
    *  cocore collection; non-cocore events on the same firehose are
    *  ignored. Returns the unsubscribe fn. */
   subscribe(firehose: Firehose): () => void {
-    const unsub = firehose.on(null, async (rec: IndexedRecord) => {
+    const unsubRecords = firehose.on(null, async (rec: IndexedRecord) => {
       this.ingest({
         uri: rec.uri,
         cid: rec.cid,
@@ -92,6 +108,13 @@ export class Indexer {
         record: rec.body,
       });
     });
+    const unsubDeletions = firehose.onDelete(null, async (del: RecordDeletion) => {
+      this.remove(del);
+    });
+    const unsub = () => {
+      unsubRecords();
+      unsubDeletions();
+    };
     this.unsubscribe = unsub;
     return unsub;
   }
