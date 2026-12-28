@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { __resetHydrateCacheForTests } from "../bsky-hydrate.ts";
+import { __resetHydrateCacheForTests, __setLookupTimeoutForTests } from "../bsky-hydrate.ts";
 import { Store } from "../store.ts";
 import { buildAppviewApp } from "./server.ts";
 import { withAppviewServer } from "./http-app.ts";
@@ -27,6 +27,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   globalThis.fetch = originalFetch;
+  __setLookupTimeoutForTests();
   vi.clearAllMocks();
 });
 
@@ -800,6 +801,111 @@ test("listAccounts hydrates handle + displayName from bsky when no local profile
     // bob's was hydrated from the bsky appview.
     assert.equal(byDid["did:plc:bob"]!.handle, "bob.bsky.social");
     assert.equal(byDid["did:plc:bob"]!.displayName, "Bob");
+  });
+});
+
+/** Like `mockBskyAppview`, but the DIDs in `silent` never get an
+ *  answer: the request stays pending until the caller aborts it.
+ *  Returns how many times each DID was looked up. */
+function mockBskyAppviewWithSilence(
+  profiles: Record<string, { handle: string; displayName?: string }>,
+  silent: string[],
+): Map<string, number> {
+  const asked = new Map<string, number>();
+  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (!url.includes("public.api.bsky.app")) {
+      return originalFetch(input, init);
+    }
+    const actor = new URL(url).searchParams.get("actor") ?? "";
+    asked.set(actor, (asked.get(actor) ?? 0) + 1);
+    if (silent.includes(actor)) {
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () =>
+          reject(new DOMException("This operation was aborted", "AbortError")),
+        );
+      });
+    }
+    const hit = profiles[actor];
+    if (!hit) return Promise.resolve(new Response("not found", { status: 404 }));
+    return Promise.resolve(
+      new Response(
+        JSON.stringify({ did: actor, handle: hit.handle, displayName: hit.displayName }),
+        {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        },
+      ),
+    );
+  }) as unknown as typeof fetch;
+  return asked;
+}
+
+function seedJobOnly(store: Store, did: string): void {
+  store.upsert({
+    uri: `at://${did}/dev.cocore.compute.job/3l1`,
+    cid: `cid-${did}-job`,
+    collection: "dev.cocore.compute.job",
+    repo: did,
+    rkey: "3l1",
+    body: { model: "stub" },
+  });
+}
+
+test("listAccounts still answers when bsky leaves one member's lookup unanswered", async () => {
+  // Neither member has a local profile, so both are hydrated from the
+  // bsky appview. Bob's lookup never gets a response. The directory
+  // must come back anyway, with carol hydrated and bob listed bare.
+  const dir = mkdtempSync(join(tmpdir(), "cocore-hydrate-silent-"));
+  const store = new Store(join(dir, "appview.db"));
+  seedJobOnly(store, "did:plc:bob");
+  seedJobOnly(store, "did:plc:carol");
+  const asked = mockBskyAppviewWithSilence(
+    { "did:plc:carol": { handle: "carol.bsky.social", displayName: "Carol" } },
+    ["did:plc:bob"],
+  );
+  __setLookupTimeoutForTests(150);
+
+  await withAppviewServer(buildAppviewApp(store), async (base) => {
+    const t0 = performance.now();
+    const res = await fetch(`${base}/xrpc/dev.cocore.account.listAccounts`);
+    const ms = performance.now() - t0;
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as { accounts: AccountSummaryWire[]; total: number };
+    const byDid = Object.fromEntries(body.accounts.map((a) => [a.did, a]));
+    assert.equal(body.total, 2);
+    assert.equal(byDid["did:plc:carol"]!.handle, "carol.bsky.social");
+    assert.equal(byDid["did:plc:carol"]!.displayName, "Carol");
+    assert.ok(byDid["did:plc:bob"], "bob dropped from the directory");
+    assert.equal(byDid["did:plc:bob"]!.handle ?? null, null);
+    assert.ok(ms < 2_000, `the read waited on the unanswered lookup (${ms.toFixed(0)}ms)`);
+
+    // A second read (a caller retrying, or the next page load) does not
+    // go back to bsky for the same member, so it cannot be held up again.
+    const again = await fetch(`${base}/xrpc/dev.cocore.account.listAccounts`);
+    assert.equal(again.status, 200);
+    assert.equal(asked.get("did:plc:bob"), 1);
+  });
+});
+
+test("getProfile still answers when bsky leaves the member's lookup unanswered", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "cocore-hydrate-silent-profile-"));
+  const store = new Store(join(dir, "appview.db"));
+  seedJobOnly(store, "did:plc:bob");
+  mockBskyAppviewWithSilence({}, ["did:plc:bob"]);
+  __setLookupTimeoutForTests(150);
+
+  await withAppviewServer(buildAppviewApp(store), async (base) => {
+    const t0 = performance.now();
+    const res = await fetch(
+      `${base}/xrpc/dev.cocore.account.getProfile?did=${encodeURIComponent("did:plc:bob")}`,
+    );
+    const ms = performance.now() - t0;
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as { profile: { did: string; handle: string | null } };
+    assert.equal(body.profile.did, "did:plc:bob");
+    assert.equal(body.profile.handle ?? null, null);
+    assert.ok(ms < 2_000, `the read waited on the unanswered lookup (${ms.toFixed(0)}ms)`);
   });
 });
 
