@@ -115,7 +115,10 @@ export function intakeCompare(result: "matched" | "only_relay" | "only_jetstream
  *  rows are no longer served. "restored": it is active again and they are.
  *  "purged": it is deleted and its rows are gone. "unclear": the PDS gave no
  *  usable answer. "dropped": the PDS or PLC stayed unreachable past the
- *  retry budget. Neither of the last two changes anything. */
+ *  retry budget. Neither of the last two changes anything. The periodic
+ *  sweep's checks tick the same outcomes, with two differences: an account
+ *  a sweep finds deleted is "set_aside" first and "purged" when a later
+ *  check agrees, and a sweep's retry budget is one attempt. */
 const intakeAccountChecks = Metric.counter("cocore.intake.accounts", {
   description: "account-status checks by what the PDS's answer did to the index",
 });

@@ -32,11 +32,12 @@ record its author did not sign.
 
 ## Settings
 
-| Variable               | Meaning                                                                                                            |
-| ---------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| `COCORE_INTAKE`        | `relay`, `shadow` or `jetstream`.                                                                                  |
-| `COCORE_JETSTREAM_URL` | Optional. Comma-separated Jetstream subscribe URLs, tried in rotation. Empty uses Bluesky's four public instances. |
-| `COCORE_RELAY_URL`     | Unchanged. Ignored in `jetstream` mode.                                                                            |
+| Variable                     | Meaning                                                                                                              |
+| ---------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `COCORE_INTAKE`              | `relay`, `shadow` or `jetstream`.                                                                                    |
+| `COCORE_JETSTREAM_URL`       | Optional. Comma-separated Jetstream subscribe URLs, tried in rotation. Empty uses Bluesky's four public instances.   |
+| `COCORE_RELAY_URL`           | Unchanged. Ignored in `jetstream` mode.                                                                              |
+| `COCORE_ACCOUNT_SWEEP_HOURS` | Optional. Hours between sweeps of every served account's status (see Accounts). Default 24. `0` turns the sweep off. |
 
 The Jetstream cursor (unix microseconds) is stored under its own key in the
 AppView database, separate from the relay's sequence number. With no stored
@@ -74,6 +75,19 @@ set aside too. A deletion removes the rows the account owns. Records other
 accounts wrote that mention it, such as the exchange's settlements, stay.
 Set-aside accounts are asked again every six hours, so a missed "active
 again" event is caught late rather than never.
+
+Events alone miss two cases: an account that was already gone when the
+AppView first followed accounts, and an event lost in a stream gap. So the
+AppView also sweeps. At most once every `COCORE_ACCOUNT_SWEEP_HOURS` it asks
+about every account it serves rows for, one at a time. The first look at
+whether a sweep is due comes five minutes after boot, and the time of the
+last sweep is stored, so a restart does not start another. A sweep costs one
+DID lookup and one `getRepoStatus` per account, at about two accounts a
+second, and an account event that arrives meanwhile waits behind one
+request at most. Nothing announced what a sweep finds, so a sweep never
+deletes on one answer: an account it finds deleted is set aside, and deleted
+when the next six-hourly look agrees. A PDS it cannot reach is asked again
+by the next sweep.
 
 A forged or mistaken event costs one request to a PDS and changes nothing.
 An event for an account the index holds nothing for costs nothing.
@@ -119,6 +133,9 @@ curl -s https://appview.cocore.dev/xrpc/dev.cocore.admin.pipelineState | jq .int
   many accounts have rows set aside right now. `accounts.dropped` counts
   checks given up on because the PDS stayed unreachable, with the account's
   rows left as they were. Each also writes a line naming the account.
+- `accounts.sweep` says whether a sweep is running, how many accounts the
+  latest one asked about (after a full sweep, how many accounts the index
+  serves) and when one last finished.
 
 The same numbers are exported as the `cocore.intake.records`,
 `cocore.intake.compare` and `cocore.intake.accounts` counters.

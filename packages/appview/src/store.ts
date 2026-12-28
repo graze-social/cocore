@@ -377,6 +377,7 @@ export class Store {
   private setAside;
   private inactiveStatusStmt;
   private hasServedRowStmt;
+  private nextServedRepoStmt;
   private moveAside;
   private moveBack;
   private writeAside;
@@ -393,6 +394,9 @@ export class Store {
     this.setAside = prepareWriter(this.db, "records_set_aside");
     this.inactiveStatusStmt = this.db.prepare(`SELECT status FROM inactive_repos WHERE did = ?`);
     this.hasServedRowStmt = this.db.prepare(`SELECT 1 FROM records WHERE repo = ? LIMIT 1`);
+    this.nextServedRepoStmt = this.db.prepare(
+      `SELECT repo FROM records WHERE repo > ? ORDER BY repo LIMIT 1`,
+    );
     // A URI is in one of the two tables at a time (see writeAside below), so
     // a move meets no copy of a row at the other end. The conflict clauses
     // only decide what happens to a row some earlier fault left behind, and
@@ -491,6 +495,15 @@ export class Store {
       did: string;
     }>;
     return rows.map((r) => r.did);
+  }
+
+  /** The next account with served rows, in DID order, after `after` ("" for
+   *  the first), or null at the end. One index seek, however many rows the
+   *  accounts have: `SELECT DISTINCT repo` would walk every row of a busy
+   *  provider to reach the next account. */
+  nextServedRepo(after: string): string | null {
+    const row = this.nextServedRepoStmt.get(after) as { repo: string } | undefined;
+    return row?.repo ?? null;
   }
 
   /** Start setting an account's rows aside. From here on `upsert` writes

@@ -742,6 +742,301 @@ describe("AccountFollower", () => {
   });
 });
 
+// ---------------------------------------------------------------- sweep ----
+
+/** A follower for sweep tests: no pause between accounts, no timers. */
+function sweeper(
+  store: Store,
+  deps: AccountStatusDeps,
+  opts: { retryDelaysMs?: number[]; sweepEveryMs?: number; now?: () => number } = {},
+) {
+  const lines: string[] = [];
+  const f = new AccountFollower({
+    store,
+    deps,
+    retryDelaysMs: opts.retryDelaysMs ?? [],
+    recheckMs: 0,
+    sweepGapMs: 0,
+    ...(opts.sweepEveryMs !== undefined ? { sweepEveryMs: opts.sweepEveryMs } : {}),
+    ...(opts.now ? { now: opts.now } : {}),
+    log: (line) => lines.push(line),
+  });
+  return { follower: f, lines };
+}
+
+/** A PDS that holds its answer about one account until `release()`. */
+function gatedPds(held: string, answers: Record<string, RepoStatusAnswer> = {}) {
+  const asked: string[] = [];
+  let release: () => void = () => {};
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  const deps: AccountStatusDeps = {
+    resolvePds: async () => PDS,
+    fetchRepoStatus: async (_pds, did) => {
+      asked.push(did);
+      if (did === held) await gate;
+      return answers[did] ?? ok(did, true);
+    },
+  };
+  return { deps, asked, release };
+}
+
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+describe("AccountFollower sweep", () => {
+  it("stops serving an account that was deleted with no event ever sent, and removes it on a second look", async () => {
+    const store = newStore();
+    const aliceRows = [put(store, ALICE, PROFILE, "self"), put(store, ALICE, RECEIPT, "r1")];
+    const bobRow = put(store, BOB, RECEIPT, "r1", { requester: ALICE });
+    const bobBefore = store.get(bobRow);
+    const pds = fakePds({ [ALICE]: xrpcError("RepoNotFound") });
+    const { follower: f, lines } = sweeper(store, pds.deps);
+
+    expect(await f.sweep()).toBe(2);
+
+    // Not served from the first answer on. Not deleted on that answer alone.
+    for (const uri of aliceRows) expect(store.get(uri), uri).toBeNull();
+    expect(store.inactiveStatus(ALICE)).toBe("deleted");
+    expect(setAsideCount(store, ALICE)).toBe(2);
+    expect(lines.join("\n")).toContain("until a second look agrees");
+    expect(store.get(bobRow)).toEqual(bobBefore);
+
+    // The re-check of set-aside accounts is the second look.
+    f.recheckInactive();
+    await f.idle();
+
+    expect(store.tracksRepo(ALICE)).toBe(false);
+    expect(setAsideCount(store, ALICE)).toBe(0);
+    expect(store.get(bobRow)).toEqual(bobBefore);
+    expect(pds.asked).toEqual([ALICE, BOB, ALICE]);
+    store.db.close();
+  });
+
+  it("a wrong `RepoNotFound` on a sweep costs nothing once the PDS answers properly again", async () => {
+    const store = newStore();
+    const uri = put(store, ALICE, RECEIPT, "r1");
+    const pds = fakePds({ [ALICE]: xrpcError("RepoNotFound") });
+    const { follower: f } = sweeper(store, pds.deps);
+    await f.sweep();
+    expect(store.get(uri)).toBeNull();
+
+    pds.answers.set(ALICE, ok(ALICE, true));
+    f.recheckInactive();
+    await f.idle();
+
+    expect(store.get(uri)).not.toBeNull();
+    expect(store.inactiveStatus(ALICE)).toBeNull();
+    store.db.close();
+  });
+
+  it("sets aside an account it finds deactivated, suspended or taken down", async () => {
+    const store = newStore();
+    const uri = put(store, ALICE, RECEIPT, "r1");
+    const bob = put(store, BOB, RECEIPT, "r1");
+    const { follower: f } = sweeper(
+      store,
+      fakePds({ [ALICE]: ok(ALICE, false, "takendown") }).deps,
+    );
+
+    await f.sweep();
+
+    expect(store.get(uri)).toBeNull();
+    expect(store.inactiveStatus(ALICE)).toBe("takendown");
+    expect(store.get(bob)).not.toBeNull();
+    store.db.close();
+  });
+
+  it("asks about every served account once, however many rows each has", async () => {
+    const store = newStore();
+    const dids = Array.from({ length: 450 }, (_, i) => `did:plc:acct${String(i).padStart(4, "0")}`);
+    for (const did of dids) put(store, did, PROFILE, "self");
+    for (let i = 0; i < 30; i++) put(store, dids[7] as string, RECEIPT, `r${i}`);
+    // An account whose rows are already set aside is not part of a sweep.
+    store.markRepoInactive(dids[3] as string, "deactivated");
+    store.setAsideRows(dids[3] as string, 10);
+    const pds = fakePds();
+    const { follower: f, lines } = sweeper(store, pds.deps);
+
+    expect(await f.sweep()).toBe(449);
+
+    expect(pds.asked).toEqual(dids.filter((_, i) => i !== 3));
+    expect(f.getStats().sweep).toMatchObject({ running: false, completed: 1, asked: 449 });
+    expect(f.getStats().sweep.lastFinishedAt).not.toBeNull();
+    expect(lines.at(-1)).toContain("sweep asked about 449 accounts");
+    store.db.close();
+  });
+
+  it("tries an unreachable PDS once, leaves that account's rows, and goes on to the others", async () => {
+    const store = newStore();
+    const uri = put(store, ALICE, RECEIPT, "r1");
+    put(store, BOB, RECEIPT, "r1");
+    const pds = fakePds({
+      [ALICE]: () => {
+        throw new Error("connect ETIMEDOUT");
+      },
+      [BOB]: ok(BOB, false, "deactivated"),
+    });
+    // A retry budget is configured, and a sweep does not use it.
+    const { follower: f, lines } = sweeper(store, pds.deps, { retryDelaysMs: [1, 1, 1] });
+
+    expect(await f.sweep()).toBe(2);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await f.idle();
+
+    expect(pds.asked).toEqual([ALICE, BOB]);
+    expect(store.get(uri)).not.toBeNull();
+    expect(store.inactiveStatus(ALICE)).toBeNull();
+    expect(store.inactiveStatus(BOB)).toBe("deactivated");
+    expect(f.getStats()).toMatchObject({ dropped: 1, retried: 0, pending: 0 });
+    expect(lines.join("\n")).toContain(`sweep could not ask about ${ALICE}`);
+    expect(store.pendingAccountChecks()).toEqual([]);
+    store.db.close();
+  });
+
+  it("an account event that arrives during a sweep waits behind one request, and acts as an event", async () => {
+    const store = newStore();
+    const [a, b, c] = ["did:plc:aaa", "did:plc:bbb", "did:plc:ccc"];
+    for (const did of [a, b, c]) put(store, did, RECEIPT, "r1");
+    const pds = gatedPds(a, { [c]: xrpcError("RepoNotFound") });
+    const { follower: f } = sweeper(store, pds.deps);
+
+    const sweeping = f.sweep();
+    await tick();
+    expect(pds.asked).toEqual([a]);
+    f.hint(c);
+    pds.release();
+
+    // The sweep asked about two accounts. The third was gone by its turn.
+    expect(await sweeping).toBe(2);
+    expect(pds.asked).toEqual([a, c, b]);
+    // Announced by an event, so removed on the first answer.
+    expect(store.tracksRepo(c)).toBe(false);
+    store.db.close();
+  });
+
+  it("an event about the account a sweep is asking about makes that check an announced one", async () => {
+    const store = newStore();
+    put(store, ALICE, RECEIPT, "r1");
+    const pds = gatedPds(ALICE, { [ALICE]: xrpcError("RepoNotFound") });
+    const { follower: f } = sweeper(store, pds.deps);
+
+    const sweeping = f.sweep();
+    await tick();
+    f.hint(ALICE);
+    pds.release();
+    await sweeping;
+    await f.idle();
+
+    expect(store.tracksRepo(ALICE)).toBe(false);
+    expect(setAsideCount(store, ALICE)).toBe(0);
+    expect(store.pendingAccountChecks()).toEqual([]);
+    store.db.close();
+  });
+
+  it("stop ends a sweep before its next account and leaves it to be run again", async () => {
+    const store = newStore();
+    put(store, ALICE, RECEIPT, "r1");
+    const bob = put(store, BOB, RECEIPT, "r1");
+    const pds = gatedPds(ALICE, {
+      [ALICE]: xrpcError("RepoNotFound"),
+      [BOB]: xrpcError("RepoNotFound"),
+    });
+    const { follower: f } = sweeper(store, pds.deps);
+
+    const sweeping = f.sweep();
+    await tick();
+    const stopping = f.stop();
+    pds.release();
+    await stopping;
+
+    expect(await sweeping).toBe(1);
+    expect(pds.asked).toEqual([ALICE]);
+    expect(store.tracksRepo(ALICE)).toBe(true);
+    expect(store.get(bob)).not.toBeNull();
+    expect(f.getStats().sweep).toMatchObject({ completed: 0, lastFinishedAt: null });
+    store.db.close();
+  });
+
+  it("is due once per interval, and a restart does not start another", async () => {
+    const path = join(mkdtempSync(join(tmpdir(), "cocore-accounts-")), "appview.db");
+    const HOUR = 60 * 60 * 1000;
+    let clock = 1_800_000_000_000;
+    const now = () => clock;
+    const pds = fakePds();
+    const before = new Store(path);
+    put(before, ALICE, RECEIPT, "r1");
+    const first = sweeper(before, pds.deps, { sweepEveryMs: 24 * HOUR, now }).follower;
+
+    // Never swept: due.
+    first.sweepIfDue();
+    expect(first.getStats().sweep.running).toBe(true);
+    await first.sweep();
+    expect(pds.asked).toEqual([ALICE]);
+
+    // Swept an hour ago: not due.
+    clock += HOUR;
+    first.sweepIfDue();
+    expect(first.getStats().sweep.running).toBe(false);
+    await first.stop();
+    before.db.close();
+
+    // A new process, 23 hours after the sweep: still not due.
+    clock += 22 * HOUR;
+    const after = new Store(path);
+    const second = sweeper(after, pds.deps, { sweepEveryMs: 24 * HOUR, now }).follower;
+    second.sweepIfDue();
+    expect(second.getStats().sweep.running).toBe(false);
+    expect(second.getStats().sweep.lastFinishedAt).toBe(new Date(1_800_000_000_000).toISOString());
+
+    // A day after: due again.
+    clock += HOUR;
+    second.sweepIfDue();
+    expect(second.getStats().sweep.running).toBe(true);
+    await second.sweep();
+    expect(pds.asked).toEqual([ALICE, ALICE]);
+    after.db.close();
+  });
+
+  it("never sweeps on a schedule unless an interval is set", async () => {
+    const store = newStore();
+    put(store, ALICE, RECEIPT, "r1");
+    const pds = fakePds();
+    const { follower: f } = sweeper(store, pds.deps);
+
+    f.start();
+    f.sweepIfDue();
+    await tick();
+
+    expect(f.getStats().sweep.running).toBe(false);
+    expect(pds.asked).toEqual([]);
+    await f.stop();
+    store.db.close();
+  });
+
+  it("start() runs a due sweep after the delay", async () => {
+    const store = newStore();
+    put(store, ALICE, RECEIPT, "r1");
+    const pds = fakePds();
+    const f = new AccountFollower({
+      store,
+      deps: pds.deps,
+      recheckMs: 0,
+      sweepEveryMs: 60 * 60 * 1000,
+      sweepDelayMs: 5,
+      sweepGapMs: 0,
+      log: () => {},
+    });
+
+    f.start();
+    expect(pds.asked).toEqual([]);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+
+    expect(pds.asked).toEqual([ALICE]);
+    expect(f.getStats().sweep.completed).toBe(1);
+    await f.stop();
+    store.db.close();
+  });
+});
+
 // ---------------------------------------------- through the relay intake ---
 
 /** A WebSocket server, just enough of one to hand @atproto/sync the frames

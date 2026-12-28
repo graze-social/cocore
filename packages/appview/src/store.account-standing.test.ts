@@ -365,3 +365,46 @@ describe("tracking and queued checks", () => {
     store.db.close();
   });
 });
+
+describe("walking the accounts the index serves", () => {
+  function walk(store: Store): string[] {
+    const out: string[] = [];
+    for (let did = store.nextServedRepo(""); did !== null; did = store.nextServedRepo(did)) {
+      out.push(did);
+    }
+    return out;
+  }
+
+  it("gives each account once, in DID order, however many rows it has", () => {
+    const store = new Store(dbPath());
+    expect(store.nextServedRepo("")).toBeNull();
+    put(store, BOB, RECEIPT, "r1");
+    for (let i = 0; i < 40; i++) put(store, ALICE, RECEIPT, `r${i}`);
+    put(store, ALICE, PROFILE, "self");
+
+    expect(walk(store)).toEqual([ALICE, BOB]);
+    store.db.close();
+  });
+
+  it("leaves out an account whose rows are set aside", () => {
+    const store = new Store(dbPath());
+    put(store, ALICE, RECEIPT, "r1");
+    put(store, BOB, RECEIPT, "r1");
+    store.markRepoInactive(ALICE, "deactivated");
+    drain((n) => store.setAsideRows(ALICE, n));
+
+    expect(walk(store)).toEqual([BOB]);
+    store.db.close();
+  });
+
+  it("reaches the next account with one index seek, not a walk over the rows", () => {
+    const store = new Store(dbPath());
+    const plan = store.db
+      .prepare(`EXPLAIN QUERY PLAN SELECT repo FROM records WHERE repo > ? ORDER BY repo LIMIT 1`)
+      .all(ALICE) as Array<{ detail: string }>;
+    const detail = plan.map((p) => p.detail).join(" | ");
+    expect(detail).toMatch(/SEARCH records USING COVERING INDEX records_repo\w*idx \(repo>\?\)/);
+    expect(detail).not.toContain("TEMP B-TREE");
+    store.db.close();
+  });
+});

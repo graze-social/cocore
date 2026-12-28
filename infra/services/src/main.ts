@@ -148,6 +148,7 @@ const CONFIG = Effect.runSync(
     ),
     intake: Config.string("COCORE_INTAKE").pipe(Config.withDefault("relay")),
     jetstreamUrl: Config.string("COCORE_JETSTREAM_URL").pipe(Config.withDefault("")),
+    accountSweepHours: Config.integer("COCORE_ACCOUNT_SWEEP_HOURS").pipe(Config.withDefault(24)),
     reconcileIntervalSeconds: Config.integer("COCORE_RECONCILE_INTERVAL_SECONDS").pipe(
       Config.withDefault(60),
     ),
@@ -402,7 +403,16 @@ async function main() {
   //     account's rows are removed, and rows set aside come back when the
   //     PDS says the account is active again. It also resumes any check a
   //     previous run left unfinished.
-  const accounts = new AccountFollower({ store });
+  //
+  //     An account that was already gone before this ran, or whose event
+  //     was lost in a stream gap, never sends a hint. So the follower also
+  //     sweeps every account the index serves, at most once per
+  //     COCORE_ACCOUNT_SWEEP_HOURS (0 turns it off). The time of the last
+  //     sweep is kept in the store, so a restart does not start another.
+  const accounts = new AccountFollower({
+    store,
+    sweepEveryMs: Math.max(0, CONFIG.accountSweepHours) * 60 * 60 * 1000,
+  });
   accounts.subscribe(firehose);
   accounts.start();
   shutdown.onStop("account follower", () => accounts.stop());
