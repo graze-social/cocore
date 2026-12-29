@@ -36,6 +36,15 @@ export interface ResolverStore {
 
 export interface PdsBackedResolverOptions {
   store: ResolverStore;
+  /** A second local read, tried when `store.get` misses and before the PDS
+   *  is asked: the job and payment authorization records the index has
+   *  stopped serving because their author deleted them, and still keeps
+   *  until the authorization expires (`Store.getHeldForSettlement`). Work
+   *  dispatched under an authorization stays settleable for as long as the
+   *  authorization runs, whether or not the two records are still in the
+   *  requester's repo when the provider's receipt arrives. Omit where
+   *  nothing is held. */
+  held?: (uri: string) => IndexedRecord | null;
   /** PDS fetch seam. Defaults to the SDK's HTTPS getRecord resolver; tests
    *  inject a stub. Returns the record, or null when the DID has no PDS
    *  service entry / the record doesn't exist yet. Throws `ResolveError` for
@@ -67,6 +76,7 @@ function collectionOf(uri: string): string {
  *
  *  Resolution order for each URI:
  *    1. local store hit            → return it (source "store")
+ *       (the index, then a copy held for settlement: see `held`)
  *    2. negative cache still warm   → return null (no PDS call)
  *    3. PDS getRecord hit           → back-fill store, return it (source "pds")
  *    4. PDS reports not-found       → negative-cache + return null (source "miss")
@@ -95,6 +105,11 @@ export function makePdsBackedResolver(
     if (local) {
       tick("store");
       return local;
+    }
+    const held = opts.held?.(uri) ?? null;
+    if (held) {
+      tick("store");
+      return held;
     }
 
     const until = negativeUntil.get(uri);

@@ -27,7 +27,13 @@ import { HttpRouter } from "@effect/platform";
 import { Config, Duration, Effect, Metric, Option, Redacted, Schedule } from "effect";
 
 import { Firehose, type IndexedRecord } from "@cocore/sdk";
-import { Indexer, IntakeCompare, JetstreamIntake, RelayFirehose } from "@cocore/appview/indexer";
+import {
+  Indexer,
+  IntakeCompare,
+  JetstreamIntake,
+  RelayFirehose,
+  defaultIntakeDeps,
+} from "@cocore/appview/indexer";
 import { Store } from "@cocore/appview/store";
 import { buildAppviewSplit } from "@cocore/appview/api";
 import { AccountStore } from "@cocore/appview/account-store";
@@ -608,7 +614,12 @@ async function main() {
     // dead relay or a dropped mirror hint can no longer strand a receipt in
     // resolve-failed forever (the 2026-06 settlement stall). See
     // resolve-record.ts.
-    resolveRecord: makePdsBackedResolver({ store, runtime, log: (l) => console.error(l) }),
+    resolveRecord: makePdsBackedResolver({
+      store,
+      held: (uri) => store.getHeldForSettlement(uri),
+      runtime,
+      log: (l) => console.error(l),
+    }),
   });
   // Wrap publisher.publish so settlements re-enter the firehose for
   // any subscriber that watches it directly (tests, etc.).
@@ -839,8 +850,10 @@ async function main() {
     accountStore,
     appviewDid: APPVIEW_DID,
     // The bridge runs in this same process; `/api/agent/status` reads the
-    // ledger through it. PDS writes update `store` directly.
+    // ledger through it. PDS writes update `store` directly, once the
+    // written repo proves the write (`repoProof`).
     bridgeUrl: BRIDGE_URL,
+    repoProof: defaultIntakeDeps({ cacheIdentity: true }),
     internalSecret: Option.isSome(INTERNAL_SECRET)
       ? Redacted.value(INTERNAL_SECRET.value)
       : undefined,

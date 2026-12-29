@@ -35,7 +35,7 @@ import {
 } from "@cocore/sdk/multimodal-envelope";
 
 import { verifyServiceAuthToken } from "../auth/service-auth.ts";
-import { indexPublish, type WriteIndex } from "../pds/write.ts";
+import { followWritten, type WriteIndex } from "../pds/write.ts";
 import type { Store } from "../store.ts";
 import { type DispatchInputs, type ProfileForCredit, runDispatch } from "./dispatch.ts";
 
@@ -52,9 +52,10 @@ export interface InferenceContext {
   advisorUrl: string;
   /** Exchange DID stamped onto the paymentAuthorization + job. */
   exchangeDid: string;
-  /** This AppView's own index, so the job is on the in-app dashboard as soon
-   *  as it is written. When unset, writes still land on the PDS and the wire
-   *  intake catches up. */
+  /** This AppView's own index, so the job is on the in-app dashboard without
+   *  waiting for the wire intake: after each write it is brought in line
+   *  with what the requester's repo provably holds. When unset, writes still
+   *  land on the PDS and the wire intake catches up. */
   index?: WriteIndex;
 }
 
@@ -222,10 +223,11 @@ function parseDispatch(body: DispatchBody): ParsedDispatch | string {
 }
 
 /** A RecordTransport that writes to the requester's PDS through an
- *  already-restored, DPoP-bound session, indexing each write so the in-app
- *  dashboard sees the job without waiting for the wire intake. Mirrors
- *  `doCreate` in pds/write.ts, but returns the published ref to the SDK
- *  rather than writing an HTTP response. */
+ *  already-restored, DPoP-bound session, and has the index follow each
+ *  write so the in-app dashboard sees the job without waiting for the wire
+ *  intake. Mirrors `doCreate` in pds/write.ts, but returns the published ref
+ *  to the SDK rather than writing an HTTP response, and does not wait for
+ *  the index: a dispatch is on the clock, and nothing in it reads the row. */
 function sessionTransport(
   session: RestoredSession,
   index: WriteIndex | undefined,
@@ -253,13 +255,8 @@ function sessionTransport(
         );
       }
       const out = (await r.json()) as { uri: string; cid: string };
-      indexPublish(index, {
-        uri: out.uri,
-        cid: out.cid,
-        collection: args.collection,
-        repo: args.repo,
-        record,
-      });
+      // Not awaited: it cannot fail, and nothing in a dispatch reads the row.
+      void followWritten(index, args.repo, args.collection, out);
       return { uri: out.uri, cid: out.cid };
     },
   };

@@ -47,6 +47,45 @@ test("ingest stores cocore records", () => {
   assert.equal(got.collection, "dev.cocore.compute.receipt");
 });
 
+test("ingest refuses a record whose uri is not the one its repo, collection and rkey spell", () => {
+  const store = newStore();
+  const idx = new Indexer(store);
+  const other = "at://did:plc:other/dev.cocore.compute.receipt/1";
+  assert.equal(
+    idx.ingest({
+      uri: other,
+      cid: "bafyother",
+      collection: "dev.cocore.compute.receipt",
+      repo: "did:plc:other",
+      rkey: "1",
+      record: receiptBody(),
+    }),
+    true,
+  );
+
+  // Events whose repo, collection or rkey do not spell that uri.
+  const shapes = [
+    { repo: "did:plc:p", collection: "dev.cocore.compute.receipt", rkey: "1" },
+    { repo: "did:plc:other", collection: "dev.cocore.compute.receipt", rkey: "2" },
+    { repo: "did:plc:other", collection: "dev.cocore.compute.job", rkey: "1" },
+  ];
+  for (const shape of shapes) {
+    assert.equal(
+      idx.ingest({
+        uri: other,
+        cid: "bafymismatch",
+        record: receiptBody({ model: "x" }),
+        ...shape,
+      }),
+      false,
+    );
+  }
+  const got = store.get(other);
+  assert.ok(got);
+  assert.equal(got.cid, "bafyother");
+  assert.equal(got.repo, "did:plc:other");
+});
+
 test("ingest ignores non-cocore collections", () => {
   const store = newStore();
   const idx = new Indexer(store);

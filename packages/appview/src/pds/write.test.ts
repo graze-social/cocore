@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
+import { Secp256k1Keypair } from "@atproto/crypto";
+import { MemoryBlockstore, Repo, WriteOpAction, getRecords } from "@atproto/repo";
 import { HttpRouter } from "@effect/platform";
 import { metrics } from "@cocore/o11y";
 import { Effect, Metric } from "effect";
@@ -7,11 +9,14 @@ import { AccountStore } from "../operational/account-store.ts";
 import type { AppviewOAuthClient } from "../auth/oauth-client.ts";
 import { withAppviewServer } from "../api/http-app.ts";
 import { Indexer } from "../indexer/index.ts";
+import type { IntakeDeps, RecordPath } from "../indexer/jetstream-intake.ts";
+import { WriteConfirmer } from "../indexer/write-confirm.ts";
 import { Store } from "../store.ts";
 import {
   buildInternalPdsRouter,
   buildPdsRouter,
   buildProxyAliasRouter,
+  followWritten,
   type WriteIndex,
 } from "./write.ts";
 
@@ -21,9 +26,11 @@ const INTERNAL_SECRET = "test-internal-secret";
 /** A fake OAuth client whose restored session echoes the repo call it
  *  received, so tests can assert what would have hit the PDS. `restore`
  *  returns null for `nullFor` DIDs (simulates an expired session). */
+type PdsReply = { status: number; body: unknown };
+
 function fakeOauth(
   opts: {
-    reply?: (path: string, payload: unknown) => { status: number; body: unknown };
+    reply?: (path: string, payload: unknown) => PdsReply | Promise<PdsReply>;
     nullFor?: Set<string>;
   } = {},
 ): AppviewOAuthClient {
@@ -55,7 +62,7 @@ function fakeOauth(
       return {
         handle: async (path: string, init: { body?: string }) => {
           const payload = init.body ? JSON.parse(init.body) : {};
-          const { status, body } = reply(path, payload);
+          const { status, body } = await reply(path, payload);
           return new Response(JSON.stringify(body), {
             status,
             headers: { "content-type": "application/json" },
@@ -73,10 +80,16 @@ async function withServer(
   oauth: AppviewOAuthClient | undefined,
   fn: (base: string, secret: string) => Promise<void>,
   index?: WriteIndex,
+  indexWaitMs?: number,
 ): Promise<void> {
   const accounts = new AccountStore(":memory:");
   const { secret } = accounts.createKey({ did: ALICE, name: "agent" });
-  const ctx = { accounts, oauth: oauth ?? fakeOauth(), ...(index ? { index } : {}) };
+  const ctx = {
+    accounts,
+    oauth: oauth ?? fakeOauth(),
+    ...(index ? { index } : {}),
+    ...(indexWaitMs === undefined ? {} : { indexWaitMs }),
+  };
   const proxyAlias = buildProxyAliasRouter(ctx);
   const router = HttpRouter.empty.pipe(
     HttpRouter.concat(buildPdsRouter(ctx)),
@@ -373,31 +386,115 @@ describe("$type framing (strict PDS)", () => {
   });
 });
 
-// A write the PDS accepts has to show in the AppView's own index by the time
-// the write answers. The write routes used to ask the bridge to do that over
-// HTTP with no credentials; the bridge has refused such calls since it began
-// requiring the internal API key, and nothing else removed a deleted record's
-// row, so it stayed in the index for good (seen on production 2026-12-28: a
-// record deleted through `/api/pds/deleteRecord` was gone from its PDS and
-// still served by `verifySettlement`).
+// A write made through these routes has to show in the AppView's own index
+// by the time the write answers. The routes used to ask the bridge to do
+// that over HTTP with no credentials; the bridge has refused such calls
+// since it began requiring the internal API key, and nothing else removed a
+// deleted record's row, so it stayed in the index for good (seen on
+// production 2026-12-28: a record deleted through `/api/pds/deleteRecord`
+// was gone from its PDS and still served by `verifySettlement`).
+//
+// What the index follows is the caller's repo, not the PDS's answer. So
+// these tests put a REAL signed repo behind the fake PDS and let the index
+// read proofs from it, exactly as it reads them from a PDS in production.
 describe("the index follows the write path", () => {
   const PROFILE = "dev.cocore.account.profile";
   const PROFILE_URI = `at://${ALICE}/${PROFILE}/self`;
 
-  /** A real Store behind the real Indexer, holding one record of Alice's. */
-  function indexWithProfile(): { store: Store; index: Indexer } {
+  async function collect(chunks: AsyncIterable<Uint8Array>): Promise<Uint8Array> {
+    const parts: Uint8Array[] = [];
+    for await (const chunk of chunks) parts.push(chunk);
+    const out = new Uint8Array(parts.reduce((n, part) => n + part.byteLength, 0));
+    let offset = 0;
+    for (const part of parts) {
+      out.set(part, offset);
+      offset += part.byteLength;
+    }
+    return out;
+  }
+
+  /** Alice's signed repo, the PDS routes that write to it, the proofs it
+   *  serves, and an index that follows it. `answer` lets a test have the PDS
+   *  say something other than what it did. */
+  async function world(
+    opts: {
+      answer?: (path: string, payload: unknown, honest: PdsReply) => PdsReply | Promise<PdsReply>;
+    } = {},
+  ) {
+    const keypair = await Secp256k1Keypair.create();
+    const storage = new MemoryBlockstore();
+    let repo = await Repo.create(storage, ALICE, keypair, []);
+    const cidAt = async (collection: string, rkey: string) =>
+      (await repo.data.get(`${collection}/${rkey}`))?.toString() ?? null;
+    const put = async (collection: string, rkey: string, record: Record<string, unknown>) => {
+      const action = (await cidAt(collection, rkey)) ? WriteOpAction.Update : WriteOpAction.Create;
+      repo = await repo.applyWrites({ action, collection, rkey, record }, keypair);
+      return (await cidAt(collection, rkey))!;
+    };
+    const remove = async (collection: string, rkey: string) => {
+      repo = await repo.applyWrites({ action: WriteOpAction.Delete, collection, rkey }, keypair);
+    };
+
+    /** The PDS doing what it was asked. */
+    const honest = async (path: string, payload: unknown): Promise<PdsReply> => {
+      const p = payload as { collection: string; rkey?: string; record?: Record<string, unknown> };
+      if (path.endsWith("deleteRecord")) {
+        if (!(await cidAt(p.collection, p.rkey!))) {
+          return {
+            status: 400,
+            body: { error: "InvalidRequest", message: "Could not locate record" },
+          };
+        }
+        await remove(p.collection, p.rkey!);
+        return { status: 200, body: {} };
+      }
+      const rkey = p.rkey ?? "rk";
+      const cid = await put(p.collection, rkey, p.record!);
+      return {
+        status: 200,
+        body: { uri: `at://${ALICE}/${p.collection}/${rkey}`, cid, commit: { cid: "c", rev: "r" } },
+      };
+    };
+    const oauth = fakeOauth({
+      reply: async (path, payload) => {
+        const done = await honest(path, payload);
+        return opts.answer ? opts.answer(path, payload, done) : done;
+      },
+    });
+
+    const deps: IntakeDeps & { fetches: number } = {
+      fetches: 0,
+      resolveIdentity: async () => ({ pds: "https://pds.example.com", signingKey: keypair.did() }),
+      fetchRecordProof: async (_pds: string, path: RecordPath) => {
+        deps.fetches += 1;
+        return collect(
+          getRecords(storage, repo.cid, [{ collection: path.collection, rkey: path.rkey }]),
+        );
+      },
+    };
     const store = new Store(":memory:");
-    const index = new Indexer(store);
-    index.ingest({
+    const indexer = new Indexer(store);
+    // Retries a millisecond apart: a test of a PDS that stays down should
+    // not take the seconds production allows it.
+    const index = new WriteConfirmer(indexer, store, deps, { retryDelaysMs: [1, 1] });
+    return { put, remove, cidAt, oauth, deps, store, indexer, index };
+  }
+
+  /** A world where Alice's profile is in her repo and in the index. */
+  async function worldWithProfile(opts: Parameters<typeof world>[0] = {}) {
+    const w = await world(opts);
+    const record = { $type: PROFILE, displayName: "Alice" };
+    const cid = await w.put(PROFILE, "self", record);
+    w.indexer.ingest({
       uri: PROFILE_URI,
-      cid: "bafyold",
+      cid,
       collection: PROFILE,
       repo: ALICE,
       rkey: "self",
-      record: { displayName: "Alice" },
+      record,
     });
-    expect(store.get(PROFILE_URI)).not.toBeNull();
-    return { store, index };
+    expect(w.store.get(PROFILE_URI)).not.toBeNull();
+    return w;
   }
 
   /** How each delete route is called: the bearer route, the deprecated alias
@@ -429,46 +526,69 @@ describe("the index follows the write path", () => {
     });
   }
 
+  const notFollowed = async () =>
+    (await Effect.runPromise(Metric.value(metrics.mirrorFailed))).count as number;
+
   it.each(deleteRoutes)(
     "a record deleted through %s is gone from the index when the delete answers",
     async (path, headers, extra) => {
-      const { store, index } = indexWithProfile();
+      const w = await worldWithProfile();
       await withServer(
-        undefined,
+        w.oauth,
         async (base, secret) => {
           const r = await deleteProfile(base, path, headers(secret), extra);
           expect(r.status).toBe(200);
           // No waiting: the row is gone before the response is.
-          expect(store.get(PROFILE_URI)).toBeNull();
+          expect(w.store.get(PROFILE_URI)).toBeNull();
         },
-        index,
+        w.index,
       );
     },
   );
 
-  it("drops the row when the PDS says the record is already gone", async () => {
-    const { store, index } = indexWithProfile();
-    const pds = fakeOauth({
-      reply: () => ({
-        status: 400,
-        body: { error: "InvalidRequest", message: "Could not locate record" },
-      }),
-    });
+  it("drops the row when the PDS says the record is already gone and the repo proves it", async () => {
+    const w = await worldWithProfile();
+    // Deleted somewhere else; the index has not heard.
+    await w.remove(PROFILE, "self");
     await withServer(
-      pds,
+      w.oauth,
       async (base, secret) => {
         const r = await deleteProfile(base, "/pds/deleteRecord", {
           authorization: `Bearer ${secret}`,
         });
         expect((await r.json()) as unknown).toMatchObject({ alreadyGone: true });
-        expect(store.get(PROFILE_URI)).toBeNull();
+        expect(w.store.get(PROFILE_URI)).toBeNull();
       },
-      index,
+      w.index,
+    );
+  });
+
+  // "Not found" is an answer anything on the way can give: a proxy in front
+  // of the PDS, a PDS that is restarting, a route that moved. None of them
+  // says the record is gone.
+  it.each([
+    ["a bare 404", 404, { error: "NotFound" }],
+    ["a proxy's 404 page", 404, "<html>404 page not found</html>"],
+    ["a 400 that says something else was not found", 400, { message: "Repo not found" }],
+  ])("keeps the row on %s while the repo still holds the record", async (_what, status, body) => {
+    const w = await worldWithProfile();
+    const unreached = fakeOauth({ reply: () => ({ status, body }) });
+    await withServer(
+      unreached,
+      async (base, secret) => {
+        const r = await deleteProfile(base, "/pds/deleteRecord", {
+          authorization: `Bearer ${secret}`,
+        });
+        // What the caller is told is unchanged: its dedup loop moves on.
+        expect((await r.json()) as unknown).toMatchObject({ alreadyGone: true });
+        expect(w.store.get(PROFILE_URI)).not.toBeNull();
+      },
+      w.index,
     );
   });
 
   it("keeps the row when a swap fails: the repo holds another version of the record", async () => {
-    const { store, index } = indexWithProfile();
+    const w = await worldWithProfile();
     const pds = fakeOauth({
       reply: () => ({
         status: 400,
@@ -486,14 +606,16 @@ describe("the index follows the write path", () => {
         );
         // The caller is still told the version it named is gone.
         expect((await r.json()) as unknown).toMatchObject({ alreadyGone: true });
-        expect(store.get(PROFILE_URI)).not.toBeNull();
+        expect(w.store.get(PROFILE_URI)).not.toBeNull();
+        // Nothing was even asked of the repo: there is no deletion to prove.
+        expect(w.deps.fetches).toBe(0);
       },
-      index,
+      w.index,
     );
   });
 
   it("keeps the row when the PDS refuses the delete", async () => {
-    const { store, index } = indexWithProfile();
+    const w = await worldWithProfile();
     const pds = fakeOauth({
       reply: () => ({ status: 500, body: { error: "InternalServerError" } }),
     });
@@ -504,24 +626,25 @@ describe("the index follows the write path", () => {
           authorization: `Bearer ${secret}`,
         });
         expect(r.status).toBe(502);
-        expect(store.get(PROFILE_URI)).not.toBeNull();
+        expect(w.store.get(PROFILE_URI)).not.toBeNull();
+        expect(w.deps.fetches).toBe(0);
       },
-      index,
+      w.index,
     );
   });
 
   it("indexes a created or replaced record when the write answers", async () => {
-    const store = new Store(":memory:");
+    const w = await world();
     await withServer(
-      undefined,
+      w.oauth,
       async (base, secret) => {
         const created = await post(base, "/pds/createRecord", secret, {
           collection: PROFILE,
           record: { displayName: "Alice" },
         });
         expect(created.status).toBe(200);
-        expect(store.get(`at://${ALICE}/${PROFILE}/rk`)).toMatchObject({
-          cid: "bafycid",
+        expect(w.store.get(`at://${ALICE}/${PROFILE}/rk`)).toMatchObject({
+          cid: await w.cidAt(PROFILE, "rk"),
           repo: ALICE,
           rkey: "rk",
           body: { $type: PROFILE, displayName: "Alice" },
@@ -533,20 +656,173 @@ describe("the index follows the write path", () => {
           record: { displayName: "Alice B." },
         });
         expect(replaced.status).toBe(200);
-        expect(store.get(`at://${ALICE}/${PROFILE}/rk`)?.body).toMatchObject({
-          displayName: "Alice B.",
+        expect(w.store.get(`at://${ALICE}/${PROFILE}/rk`)).toMatchObject({
+          cid: await w.cidAt(PROFILE, "rk"),
+          body: { displayName: "Alice B." },
         });
       },
-      new Indexer(store),
+      w.index,
     );
   });
 
+  it("indexes what the repo holds, not what the request carried", async () => {
+    const w = await world();
+    await withServer(
+      w.oauth,
+      async (base, secret) => {
+        await post(base, "/pds/createRecord", secret, {
+          collection: PROFILE,
+          record: { displayName: "Alice" },
+        });
+        // Changed again, from somewhere else, before the next read.
+        await w.put(PROFILE, "rk", { $type: PROFILE, displayName: "Alice, elsewhere" });
+        const replaced = await post(base, "/pds/putRecord", secret, {
+          collection: PROFILE,
+          rkey: "rk",
+          record: { displayName: "Alice B." },
+        });
+        expect(replaced.status).toBe(200);
+        expect(w.store.get(`at://${ALICE}/${PROFILE}/rk`)?.cid).toBe(await w.cidAt(PROFILE, "rk"));
+      },
+      w.index,
+    );
+  });
+
+  // The PDS is whatever server the caller's DID document names. What it
+  // answers is not evidence of what any repo holds.
+  it("indexes nothing for a write the PDS reports and the repo does not hold", async () => {
+    const w = await world();
+    // A real CID, so the only thing wrong with the answer is that it is untrue.
+    const cid = await w.put(PROFILE, "elsewhere", { $type: PROFILE, displayName: "x" });
+    const pds = fakeOauth({
+      reply: (_path, payload) => {
+        const p = payload as { collection: string; rkey?: string };
+        return {
+          status: 200,
+          body: { uri: `at://${ALICE}/${p.collection}/${p.rkey ?? "rk"}`, cid },
+        };
+      },
+    });
+    await withServer(
+      pds,
+      async (base, secret) => {
+        const created = await post(base, "/pds/createRecord", secret, {
+          collection: PROFILE,
+          record: { displayName: "Never written" },
+        });
+        expect(created.status).toBe(200);
+        expect(w.store.get(`at://${ALICE}/${PROFILE}/rk`)).toBeNull();
+
+        const replaced = await post(base, "/pds/putRecord", secret, {
+          collection: PROFILE,
+          rkey: "self",
+          record: { displayName: "Never written" },
+        });
+        expect(replaced.status).toBe(200);
+        expect(w.store.get(PROFILE_URI)).toBeNull();
+      },
+      w.index,
+    );
+  });
+
+  describe("the address of a write is not the PDS's to choose", () => {
+    const OTHER = "did:plc:other";
+    const OTHER_URI = `at://${OTHER}/${PROFILE}/self`;
+
+    it.each([
+      ["another account's record", OTHER_URI],
+      ["another collection in the caller's repo", `at://${ALICE}/dev.cocore.compute.job/rk`],
+      ["a path below a record", `at://${ALICE}/${PROFILE}/rk/extra`],
+      ["no record key", `at://${ALICE}/${PROFILE}/`],
+      ["nothing at all", undefined],
+    ])("createRecord answered with %s touches no row", async (_what, uri) => {
+      const w = await world({
+        answer: (_path, _payload, honest) => ({
+          status: 200,
+          body: { ...(honest.body as object), uri },
+        }),
+      });
+      w.indexer.ingest({
+        uri: OTHER_URI,
+        cid: "bafyother",
+        collection: PROFILE,
+        repo: OTHER,
+        rkey: "self",
+        record: { $type: PROFILE, displayName: "Someone else" },
+      });
+      const before = await notFollowed();
+      await withServer(
+        w.oauth,
+        async (base, secret) => {
+          const r = await post(base, "/pds/createRecord", secret, {
+            collection: PROFILE,
+            record: { displayName: "Alice" },
+          });
+          // The PDS did write something for the caller, who is told what it said.
+          expect(r.status).toBe(200);
+        },
+        w.index,
+      );
+      expect(w.store.get(OTHER_URI)).toMatchObject({ cid: "bafyother", repo: OTHER });
+      expect(w.store.listByCollection(PROFILE).map((row) => row.uri)).toEqual([OTHER_URI]);
+      // Not one proof was asked for: there is no path of the caller's to ask about.
+      expect(w.deps.fetches).toBe(0);
+      await vi.waitFor(async () => expect(await notFollowed()).toBe(before + 1));
+    });
+
+    it("putRecord follows the path it was asked to write, whatever URI comes back", async () => {
+      const w = await world({
+        answer: (_path, _payload, honest) => ({
+          status: 200,
+          body: { ...(honest.body as object), uri: OTHER_URI },
+        }),
+      });
+      await withServer(
+        w.oauth,
+        async (base, secret) => {
+          const r = await post(base, "/pds/putRecord", secret, {
+            collection: PROFILE,
+            rkey: "self",
+            record: { displayName: "Alice" },
+          });
+          expect(r.status).toBe(200);
+        },
+        w.index,
+      );
+      expect(w.store.get(OTHER_URI)).toBeNull();
+      expect(w.store.get(PROFILE_URI)).toMatchObject({
+        repo: ALICE,
+        body: { displayName: "Alice" },
+      });
+    });
+
+    it("the dispatch route's writes are held to the same rule", async () => {
+      const calls: RecordPath[] = [];
+      const index: WriteIndex = {
+        written: async (path) => {
+          calls.push(path);
+        },
+        deleted: async () => {},
+      };
+      const JOB = "dev.cocore.compute.job";
+      await followWritten(index, ALICE, JOB, { uri: `at://${OTHER}/${JOB}/j1`, cid: "bafyjob" });
+      await followWritten(index, ALICE, JOB, {
+        uri: `at://${ALICE}/${PROFILE}/self`,
+        cid: "bafyjob",
+      });
+      await followWritten(index, ALICE, JOB, { uri: `at://${ALICE}/${JOB}/j1` });
+      expect(calls).toEqual([]);
+      await followWritten(index, ALICE, JOB, { uri: `at://${ALICE}/${JOB}/j1`, cid: "bafyjob" });
+      expect(calls).toEqual([{ did: ALICE, collection: JOB, rkey: "j1" }]);
+    });
+  });
+
   it("holds a written record to the same validation as the wire intake", async () => {
-    const store = new Store(":memory:");
+    const w = await world();
     const dropped = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
       await withServer(
-        undefined,
+        w.oauth,
         async (base, secret) => {
           // The PDS takes it (it does not know the lexicon); the index does not.
           const r = await post(base, "/pds/createRecord", secret, {
@@ -554,9 +830,9 @@ describe("the index follows the write path", () => {
             record: { foo: 1 },
           });
           expect(r.status).toBe(200);
-          expect(store.get(`at://${ALICE}/dev.cocore.compute.receipt/rk`)).toBeNull();
+          expect(w.store.get(`at://${ALICE}/dev.cocore.compute.receipt/rk`)).toBeNull();
         },
-        new Indexer(store),
+        w.index,
       );
       expect(dropped.mock.calls.flat().join(" ")).toContain("structural-invalid");
     } finally {
@@ -564,47 +840,115 @@ describe("the index follows the write path", () => {
     }
   });
 
-  it("counts and logs a write the index could not take, and still reports the PDS write", async () => {
-    const broken: WriteIndex = {
-      ingest: () => {
-        throw new Error("database is locked");
-      },
-      remove: () => {
-        throw new Error("database is locked");
-      },
+  it.each([
+    [
+      "throws",
+      {
+        written: () => {
+          throw new Error("database is locked");
+        },
+        deleted: () => {
+          throw new Error("database is locked");
+        },
+      } satisfies WriteIndex,
+    ],
+    [
+      "rejects",
+      {
+        written: () => Promise.reject(new Error("database is locked")),
+        deleted: () => Promise.reject(new Error("database is locked")),
+      } satisfies WriteIndex,
+    ],
+  ])(
+    "counts and logs a write the index could not follow (it %s), and still reports the PDS write",
+    async (_how, broken) => {
+      const before = await notFollowed();
+      // The warning goes out through Effect's logger, which writes to console.log.
+      const logged = vi.spyOn(console, "log").mockImplementation(() => {});
+      try {
+        await withServer(
+          undefined,
+          async (base, secret) => {
+            const deleted = await deleteProfile(base, "/pds/deleteRecord", {
+              authorization: `Bearer ${secret}`,
+            });
+            // The record IS gone from the PDS; the caller must hear that.
+            expect(deleted.status).toBe(200);
+
+            const created = await post(base, "/pds/createRecord", secret, {
+              collection: PROFILE,
+              record: { displayName: "Alice" },
+            });
+            expect(created.status).toBe(200);
+          },
+          broken,
+        );
+        await vi.waitFor(async () => expect(await notFollowed()).toBe(before + 2));
+        await vi.waitFor(() => {
+          const lines = logged.mock.calls.flat().join("\n");
+          expect(lines).toContain("appview index unpublish not confirmed");
+          expect(lines).toContain("appview index publish not confirmed");
+          expect(lines).toContain("database is locked");
+        });
+      } finally {
+        logged.mockRestore();
+      }
+    },
+  );
+
+  it("counts and logs a delete the repo would not prove, and still reports the PDS write", async () => {
+    const w = await worldWithProfile();
+    w.deps.fetchRecordProof = async () => {
+      throw new Error("connect ETIMEDOUT");
     };
-    const failures = async () =>
-      (await Effect.runPromise(Metric.value(metrics.mirrorFailed))).count as number;
-    const before = await failures();
-    // The warning goes out through Effect's logger, which writes to console.log.
+    const before = await notFollowed();
     const logged = vi.spyOn(console, "log").mockImplementation(() => {});
     try {
       await withServer(
-        undefined,
+        w.oauth,
         async (base, secret) => {
-          const deleted = await deleteProfile(base, "/pds/deleteRecord", {
+          const r = await deleteProfile(base, "/pds/deleteRecord", {
             authorization: `Bearer ${secret}`,
           });
-          // The record IS gone from the PDS; the caller must hear that.
-          expect(deleted.status).toBe(200);
-
-          const created = await post(base, "/pds/createRecord", secret, {
-            collection: PROFILE,
-            record: { displayName: "Alice" },
-          });
-          expect(created.status).toBe(200);
+          expect(r.status).toBe(200);
+          // Unproven, so the row waits for the wire intake.
+          expect(w.store.get(PROFILE_URI)).not.toBeNull();
         },
-        broken,
+        w.index,
       );
-      await vi.waitFor(async () => expect(await failures()).toBe(before + 2));
+      await vi.waitFor(async () => expect(await notFollowed()).toBe(before + 1));
       await vi.waitFor(() => {
         const lines = logged.mock.calls.flat().join("\n");
-        expect(lines).toContain("appview index unpublish failed");
-        expect(lines).toContain("appview index publish failed");
-        expect(lines).toContain("database is locked");
+        expect(lines).toContain("appview index unpublish not confirmed");
+        expect(lines).toContain("connect ETIMEDOUT");
       });
     } finally {
       logged.mockRestore();
     }
+  });
+
+  it("answers without waiting on an index that is slow to follow", async () => {
+    const never: WriteIndex = {
+      written: () => new Promise(() => {}),
+      deleted: () => new Promise(() => {}),
+    };
+    await withServer(
+      undefined,
+      async (base, secret) => {
+        const started = Date.now();
+        const created = await post(base, "/pds/createRecord", secret, {
+          collection: PROFILE,
+          record: { displayName: "Alice" },
+        });
+        const deleted = await deleteProfile(base, "/pds/deleteRecord", {
+          authorization: `Bearer ${secret}`,
+        });
+        expect(created.status).toBe(200);
+        expect(deleted.status).toBe(200);
+        expect(Date.now() - started).toBeLessThan(1_500);
+      },
+      never,
+      25,
+    );
   });
 });
