@@ -87,13 +87,39 @@ function fakePds(initial: Record<string, RepoStatusAnswer | (() => RepoStatusAns
   return { deps, asked, answers };
 }
 
-function follower(store: Store, deps: AccountStatusDeps, opts: { retryDelaysMs?: number[] } = {}) {
+const HOUR = 60 * 60 * 1000;
+const DAY = 24 * HOUR;
+/** The follower's default: how long a PDS must have said "deleted". */
+const GRACE = 7 * DAY;
+
+/** A clock the test moves. */
+function testClock(start = Date.UTC(2026, 11, 1)) {
+  let t = start;
+  return {
+    now: () => t,
+    advance: (ms: number) => {
+      t += ms;
+    },
+  };
+}
+
+interface FollowerTestOpts {
+  retryDelaysMs?: number[];
+  now?: () => number;
+  deleteGraceMs?: number;
+  exempt?: string[];
+}
+
+function follower(store: Store, deps: AccountStatusDeps, opts: FollowerTestOpts = {}) {
   const lines: string[] = [];
   const f = new AccountFollower({
     store,
     deps,
     retryDelaysMs: opts.retryDelaysMs ?? [],
     recheckMs: 0,
+    ...(opts.now ? { now: opts.now } : {}),
+    ...(opts.deleteGraceMs !== undefined ? { deleteGraceMs: opts.deleteGraceMs } : {}),
+    ...(opts.exempt ? { exempt: opts.exempt } : {}),
     log: (line) => lines.push(line),
   });
   return { follower: f, lines };
@@ -249,17 +275,43 @@ describe("fetchAccountStanding", () => {
 // ------------------------------------------------------------- follower ----
 
 describe("AccountFollower", () => {
-  it("removes a deleted account's rows and nobody else's", async () => {
+  it("stops serving a deleted account's rows at once, and removes them, and nobody else's, after the grace period", async () => {
     const store = newStore();
-    put(store, ALICE, PROFILE, "self");
-    put(store, ALICE, RECEIPT, "r1");
+    const aliceRows = [put(store, ALICE, PROFILE, "self"), put(store, ALICE, RECEIPT, "r1")];
     const bobProfile = put(store, BOB, PROFILE, "self");
     // In Bob's repo, naming Alice: still exists at Bob's PDS.
     const bobReceipt = put(store, BOB, RECEIPT, "r9", { requester: ALICE });
     const pds = fakePds({ [ALICE]: xrpcError("RepoNotFound") });
-    const { follower: f, lines } = follower(store, pds.deps);
+    const clock = testClock();
+    const { follower: f, lines } = follower(store, pds.deps, { now: clock.now });
 
     f.hint(ALICE);
+    await f.idle();
+
+    // Not served from the first answer on. Nothing deleted on that answer.
+    for (const uri of aliceRows) expect(store.get(uri), uri).toBeNull();
+    expect(setAsideCount(store, ALICE)).toBe(2);
+    expect(store.inactiveStatus(ALICE)).toBe("deleted");
+    expect(f.getStats()).toMatchObject({
+      hints: 1,
+      setAside: 1,
+      purged: 0,
+      inactiveAccounts: 1,
+      deletedAccounts: 1,
+    });
+    expect(lines.join("\n")).toContain(
+      `${ALICE} is deleted at its PDS; 2 rows set aside until it has stayed deleted for 7 days`,
+    );
+
+    // A day short of the grace period the PDS says so again: still kept.
+    clock.advance(GRACE - DAY);
+    f.recheckInactive();
+    await f.idle();
+    expect(setAsideCount(store, ALICE)).toBe(2);
+    expect(f.getStats().purged).toBe(0);
+
+    clock.advance(DAY);
+    f.recheckInactive();
     await f.idle();
 
     expect(store.tracksRepo(ALICE)).toBe(false);
@@ -267,19 +319,129 @@ describe("AccountFollower", () => {
     expect(store.get(bobProfile)).not.toBeNull();
     expect(store.get(bobReceipt)).not.toBeNull();
     expect(store.pendingAccountChecks()).toEqual([]);
-    expect(f.getStats()).toMatchObject({ hints: 1, purged: 1, pending: 0, inactiveAccounts: 0 });
-    expect(lines.join("\n")).toContain(`${ALICE} is deleted at its PDS; 2 rows removed`);
+    expect(f.getStats()).toMatchObject({
+      purged: 1,
+      pending: 0,
+      inactiveAccounts: 0,
+      deletedAccounts: 0,
+    });
+    expect(lines.join("\n")).toContain(
+      `${ALICE} has been deleted at its PDS for 7 days; 2 rows removed from the index`,
+    );
     store.db.close();
   });
 
-  it("removes them when the PDS answers with a `deleted` status body too", async () => {
+  it("does the same when the PDS answers with a `deleted` status body", async () => {
     const store = newStore();
-    put(store, ALICE, RECEIPT, "r1");
-    const { follower: f } = follower(store, fakePds({ [ALICE]: ok(ALICE, false, "deleted") }).deps);
+    const uri = put(store, ALICE, RECEIPT, "r1");
+    const clock = testClock();
+    const pds = fakePds({ [ALICE]: ok(ALICE, false, "deleted") });
+    const { follower: f } = follower(store, pds.deps, { now: clock.now });
 
     f.hint(ALICE);
     await f.idle();
+    expect(store.get(uri)).toBeNull();
+    expect(store.inactiveStatus(ALICE)).toBe("deleted");
 
+    clock.advance(GRACE);
+    f.hint(ALICE);
+    await f.idle();
+    expect(store.tracksRepo(ALICE)).toBe(false);
+    store.db.close();
+  });
+
+  it("one wrong `RepoNotFound` costs nothing once the PDS answers properly again, however late", async () => {
+    const store = newStore();
+    const uri = put(store, ALICE, RECEIPT, "r1", { n: 1 });
+    const before = store.get(uri);
+    // A PDS restored from a backup taken before the account existed.
+    const pds = fakePds({ [ALICE]: xrpcError("RepoNotFound") });
+    const clock = testClock();
+    const { follower: f } = follower(store, pds.deps, { now: clock.now });
+    f.hint(ALICE);
+    await f.idle();
+    expect(store.get(uri)).toBeNull();
+
+    // Its operator fixes it three weeks later, long past the grace period.
+    // Nothing asked in between, so nothing was removed.
+    clock.advance(3 * GRACE);
+    pds.answers.set(ALICE, ok(ALICE, true));
+    f.recheckInactive();
+    await f.idle();
+
+    expect(store.get(uri)).toEqual(before);
+    expect(store.inactiveStatus(ALICE)).toBeNull();
+    expect(f.getStats()).toMatchObject({ purged: 0, restored: 1 });
+    store.db.close();
+  });
+
+  it("any other answer in between starts the grace period again", async () => {
+    const store = newStore();
+    put(store, ALICE, RECEIPT, "r1");
+    const pds = fakePds({ [ALICE]: xrpcError("RepoNotFound") });
+    const clock = testClock();
+    const { follower: f } = follower(store, pds.deps, { now: clock.now });
+    const look = async (answer: RepoStatusAnswer) => {
+      pds.answers.set(ALICE, answer);
+      f.recheckInactive();
+      await f.idle();
+    };
+    f.hint(ALICE);
+    await f.idle();
+
+    clock.advance(GRACE - DAY);
+    await look(ok(ALICE, false, "deactivated"));
+    expect(store.inactiveStatus(ALICE)).toBe("deactivated");
+
+    // Deleted again two days later. Eight days after the first answer, but
+    // the account has only now started being deleted.
+    clock.advance(2 * DAY);
+    await look(xrpcError("RepoNotFound"));
+    expect(setAsideCount(store, ALICE)).toBe(1);
+
+    clock.advance(GRACE - 1);
+    await look(xrpcError("RepoNotFound"));
+    expect(setAsideCount(store, ALICE)).toBe(1);
+
+    clock.advance(1);
+    await look(xrpcError("RepoNotFound"));
+    expect(store.tracksRepo(ALICE)).toBe(false);
+    expect(f.getStats().purged).toBe(1);
+    store.db.close();
+  });
+
+  it("an answer the PDS gives no status in does not count against the account or for it", async () => {
+    const store = newStore();
+    put(store, ALICE, RECEIPT, "r1");
+    const pds = fakePds({ [ALICE]: xrpcError("RepoNotFound") });
+    const clock = testClock();
+    const { follower: f } = follower(store, pds.deps, { now: clock.now });
+    f.hint(ALICE);
+    await f.idle();
+
+    clock.advance(GRACE);
+    pds.answers.set(ALICE, xrpcError("InternalServerError", 400));
+    f.recheckInactive();
+    await f.idle();
+    // Past the grace period, but this answer did not say "deleted".
+    expect(setAsideCount(store, ALICE)).toBe(1);
+    expect(store.inactiveStatus(ALICE)).toBe("deleted");
+    store.db.close();
+  });
+
+  it("with a grace period of 0 the second look removes the rows, and the first still does not", async () => {
+    const store = newStore();
+    put(store, ALICE, RECEIPT, "r1");
+    const pds = fakePds({ [ALICE]: xrpcError("RepoNotFound") });
+    const { follower: f, lines } = follower(store, pds.deps, { deleteGraceMs: 0 });
+
+    f.hint(ALICE);
+    await f.idle();
+    expect(setAsideCount(store, ALICE)).toBe(1);
+    expect(lines.join("\n")).toContain("until a second look agrees");
+
+    f.hint(ALICE);
+    await f.idle();
     expect(store.tracksRepo(ALICE)).toBe(false);
     store.db.close();
   });
@@ -356,22 +518,67 @@ describe("AccountFollower", () => {
     }
   });
 
-  it("purges rows that were set aside when the account is later deleted", async () => {
+  it("an account that was set aside and is later deleted is removed after the grace period, counted from the deleted answer", async () => {
     const store = newStore();
     put(store, ALICE, RECEIPT, "r1");
     const pds = fakePds({ [ALICE]: ok(ALICE, false, "deactivated") });
-    const { follower: f } = follower(store, pds.deps);
+    const clock = testClock();
+    const { follower: f } = follower(store, pds.deps, { now: clock.now });
     f.hint(ALICE);
     await f.idle();
     expect(setAsideCount(store, ALICE)).toBe(1);
 
+    // Deactivated for a month, then deleted: the month does not count.
+    clock.advance(30 * DAY);
     pds.answers.set(ALICE, xrpcError("RepoNotFound"));
+    f.hint(ALICE);
+    await f.idle();
+    expect(store.inactiveStatus(ALICE)).toBe("deleted");
+    expect(setAsideCount(store, ALICE)).toBe(1);
+
+    clock.advance(GRACE);
     f.hint(ALICE);
     await f.idle();
 
     expect(setAsideCount(store, ALICE)).toBe(0);
     expect(store.inactiveStatus(ALICE)).toBeNull();
     expect(store.tracksRepo(ALICE)).toBe(false);
+    store.db.close();
+  });
+
+  it("lists an account whose rows came back for the settlement pipeline, and no other", async () => {
+    const store = newStore();
+    put(store, ALICE, RECEIPT, "r1");
+    put(store, BOB, RECEIPT, "r1");
+    const pds = fakePds({ [ALICE]: ok(ALICE, false, "deactivated") });
+    const { follower: f } = follower(store, pds.deps);
+    f.hint(ALICE);
+    // Bob is active and was never set aside.
+    f.hint(BOB);
+    await f.idle();
+    expect(store.restoredRepos()).toEqual([]);
+
+    pds.answers.set(ALICE, ok(ALICE, true));
+    f.hint(ALICE);
+    await f.idle();
+    expect(store.restoredRepos()).toEqual([ALICE]);
+    store.db.close();
+  });
+
+  it("does not remove anything when the time the account was first seen deleted cannot be read", async () => {
+    const store = newStore();
+    put(store, ALICE, RECEIPT, "r1");
+    const pds = fakePds({ [ALICE]: xrpcError("RepoNotFound") });
+    const clock = testClock();
+    const { follower: f } = follower(store, pds.deps, { now: clock.now });
+    f.hint(ALICE);
+    await f.idle();
+    store.db.prepare(`UPDATE inactive_repos SET since = 'garbled' WHERE did = ?`).run(ALICE);
+
+    clock.advance(10 * GRACE);
+    f.hint(ALICE);
+    await f.idle();
+    expect(setAsideCount(store, ALICE)).toBe(1);
     store.db.close();
   });
 
@@ -438,12 +645,12 @@ describe("AccountFollower", () => {
     await f.idle();
     // Still owed while it waits on the retry.
     expect(store.pendingAccountChecks()).toEqual([ALICE]);
-    expect(store.tracksRepo(ALICE)).toBe(true);
+    expect(store.inactiveStatus(ALICE)).toBeNull();
 
-    await vi.waitFor(() => expect(store.tracksRepo(ALICE)).toBe(false));
+    await vi.waitFor(() => expect(store.inactiveStatus(ALICE)).toBe("deleted"));
     expect(pds.asked).toHaveLength(3);
-    expect(f.getStats()).toMatchObject({ retried: 2, purged: 1, dropped: 0 });
-    expect(store.pendingAccountChecks()).toEqual([]);
+    expect(f.getStats()).toMatchObject({ retried: 2, setAside: 1, dropped: 0 });
+    await vi.waitFor(() => expect(store.pendingAccountChecks()).toEqual([]));
     store.db.close();
   });
 
@@ -501,7 +708,7 @@ describe("AccountFollower", () => {
   it("picks up a check that a previous run left unfinished", async () => {
     const path = join(mkdtempSync(join(tmpdir(), "cocore-accounts-")), "appview.db");
     const before = new Store(path);
-    put(before, ALICE, RECEIPT, "r1");
+    const uri = put(before, ALICE, RECEIPT, "r1");
     const unreachable = fakePds({
       [ALICE]: () => {
         throw new Error("timeout");
@@ -520,7 +727,8 @@ describe("AccountFollower", () => {
     second.start();
     await second.idle();
 
-    expect(after.tracksRepo(ALICE)).toBe(false);
+    expect(after.get(uri)).toBeNull();
+    expect(after.inactiveStatus(ALICE)).toBe("deleted");
     expect(after.pendingAccountChecks()).toEqual([]);
     await second.stop();
     after.db.close();
@@ -690,17 +898,19 @@ describe("AccountFollower", () => {
   });
 
   it.each([
-    ["comes back", "restoreRows", ok(ALICE, true)],
-    ["is deleted", "purgeRepoRows", xrpcError("RepoNotFound")],
+    ["comes back", "restoreRows", ok(ALICE, false, "deactivated"), ok(ALICE, true)],
+    ["is removed", "purgeRepoRows", xrpcError("RepoNotFound"), xrpcError("RepoNotFound")],
   ] as const)(
     "a record that lands just as a set-aside account %s is served, not stranded",
-    async (_what, lastStep, answer) => {
+    async (_what, lastStep, first, answer) => {
       const store = newStore();
       put(store, ALICE, RECEIPT, "r1");
-      const pds = fakePds({ [ALICE]: ok(ALICE, false, "deactivated") });
-      const { follower: f } = follower(store, pds.deps);
+      const pds = fakePds({ [ALICE]: first });
+      const clock = testClock();
+      const { follower: f } = follower(store, pds.deps, { now: clock.now });
       f.hint(ALICE);
       await f.idle();
+      clock.advance(GRACE);
 
       // A record indexed in the first microtask after the batch that found
       // nothing left: the earliest another writer can run.
@@ -748,7 +958,7 @@ describe("AccountFollower", () => {
 function sweeper(
   store: Store,
   deps: AccountStatusDeps,
-  opts: { retryDelaysMs?: number[]; sweepEveryMs?: number; now?: () => number } = {},
+  opts: FollowerTestOpts & { sweepEveryMs?: number } = {},
 ) {
   const lines: string[] = [];
   const f = new AccountFollower({
@@ -759,13 +969,18 @@ function sweeper(
     sweepGapMs: 0,
     ...(opts.sweepEveryMs !== undefined ? { sweepEveryMs: opts.sweepEveryMs } : {}),
     ...(opts.now ? { now: opts.now } : {}),
+    ...(opts.exempt ? { exempt: opts.exempt } : {}),
     log: (line) => lines.push(line),
   });
   return { follower: f, lines };
 }
 
-/** A PDS that holds its answer about one account until `release()`. */
-function gatedPds(held: string, answers: Record<string, RepoStatusAnswer> = {}) {
+/** A PDS that holds its answer about one account until `release()`. A
+ *  function entry is called each time, so it can throw. */
+function gatedPds(
+  held: string,
+  answers: Record<string, RepoStatusAnswer | (() => RepoStatusAnswer)> = {},
+) {
   const asked: string[] = [];
   let release: () => void = () => {};
   const gate = new Promise<void>((resolve) => (release = resolve));
@@ -774,7 +989,8 @@ function gatedPds(held: string, answers: Record<string, RepoStatusAnswer> = {}) 
     fetchRepoStatus: async (_pds, did) => {
       asked.push(did);
       if (did === held) await gate;
-      return answers[did] ?? ok(did, true);
+      const answer = answers[did] ?? ok(did, true);
+      return typeof answer === "function" ? answer() : answer;
     },
   };
   return { deps, asked, release };
@@ -783,13 +999,14 @@ function gatedPds(held: string, answers: Record<string, RepoStatusAnswer> = {}) 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
 describe("AccountFollower sweep", () => {
-  it("stops serving an account that was deleted with no event ever sent, and removes it on a second look", async () => {
+  it("stops serving an account that was deleted with no event ever sent, and removes it after the grace period", async () => {
     const store = newStore();
     const aliceRows = [put(store, ALICE, PROFILE, "self"), put(store, ALICE, RECEIPT, "r1")];
     const bobRow = put(store, BOB, RECEIPT, "r1", { requester: ALICE });
     const bobBefore = store.get(bobRow);
     const pds = fakePds({ [ALICE]: xrpcError("RepoNotFound") });
-    const { follower: f, lines } = sweeper(store, pds.deps);
+    const clock = testClock();
+    const { follower: f, lines } = sweeper(store, pds.deps, { now: clock.now });
 
     expect(await f.sweep()).toBe(2);
 
@@ -797,17 +1014,23 @@ describe("AccountFollower sweep", () => {
     for (const uri of aliceRows) expect(store.get(uri), uri).toBeNull();
     expect(store.inactiveStatus(ALICE)).toBe("deleted");
     expect(setAsideCount(store, ALICE)).toBe(2);
-    expect(lines.join("\n")).toContain("until a second look agrees");
+    expect(lines.join("\n")).toContain("until it has stayed deleted for 7 days");
     expect(store.get(bobRow)).toEqual(bobBefore);
 
-    // The re-check of set-aside accounts is the second look.
+    // The re-check of set-aside accounts keeps asking. A second answer that
+    // agrees is not enough before the grace period is over.
+    f.recheckInactive();
+    await f.idle();
+    expect(setAsideCount(store, ALICE)).toBe(2);
+
+    clock.advance(GRACE);
     f.recheckInactive();
     await f.idle();
 
     expect(store.tracksRepo(ALICE)).toBe(false);
     expect(setAsideCount(store, ALICE)).toBe(0);
     expect(store.get(bobRow)).toEqual(bobBefore);
-    expect(pds.asked).toEqual([ALICE, BOB, ALICE]);
+    expect(pds.asked).toEqual([ALICE, BOB, ALICE, ALICE]);
     store.db.close();
   });
 
@@ -892,7 +1115,7 @@ describe("AccountFollower sweep", () => {
     store.db.close();
   });
 
-  it("an account event that arrives during a sweep waits behind one request, and acts as an event", async () => {
+  it("an account event that arrives during a sweep waits behind one request", async () => {
     const store = newStore();
     const [a, b, c] = ["did:plc:aaa", "did:plc:bbb", "did:plc:ccc"];
     for (const did of [a, b, c]) put(store, did, RECEIPT, "r1");
@@ -905,30 +1128,38 @@ describe("AccountFollower sweep", () => {
     f.hint(c);
     pds.release();
 
-    // The sweep asked about two accounts. The third was gone by its turn.
+    // The sweep asked about two accounts. The third was no longer served by
+    // its turn: the event's check had set its rows aside.
     expect(await sweeping).toBe(2);
     expect(pds.asked).toEqual([a, c, b]);
-    // Announced by an event, so removed on the first answer.
-    expect(store.tracksRepo(c)).toBe(false);
+    expect(store.inactiveStatus(c)).toBe("deleted");
     store.db.close();
   });
 
-  it("an event about the account a sweep is asking about makes that check an announced one", async () => {
+  it("an event about the account a sweep is asking about makes that check an announced one, with an event's retries", async () => {
     const store = newStore();
     put(store, ALICE, RECEIPT, "r1");
-    const pds = gatedPds(ALICE, { [ALICE]: xrpcError("RepoNotFound") });
-    const { follower: f } = sweeper(store, pds.deps);
+    let failures = 1;
+    const pds = gatedPds(ALICE, {
+      [ALICE]: () => {
+        if (failures-- > 0) throw new Error("getRepoStatus 503 from pds.example.com");
+        return ok(ALICE, false, "deactivated");
+      },
+    });
+    const { follower: f } = sweeper(store, pds.deps, { retryDelaysMs: [1] });
 
     const sweeping = f.sweep();
     await tick();
     f.hint(ALICE);
+    // Owed in the store from the event on, which a sweep's own check is not.
+    expect(store.pendingAccountChecks()).toEqual([ALICE]);
     pds.release();
     await sweeping;
-    await f.idle();
 
-    expect(store.tracksRepo(ALICE)).toBe(false);
-    expect(setAsideCount(store, ALICE)).toBe(0);
-    expect(store.pendingAccountChecks()).toEqual([]);
+    // A sweep's check would have been left for the next sweep at the 503.
+    await vi.waitFor(() => expect(store.inactiveStatus(ALICE)).toBe("deactivated"));
+    expect(f.getStats()).toMatchObject({ retried: 1, dropped: 0, setAside: 1 });
+    await vi.waitFor(() => expect(store.pendingAccountChecks()).toEqual([]));
     store.db.close();
   });
 
@@ -958,7 +1189,6 @@ describe("AccountFollower sweep", () => {
 
   it("is due once per interval, and a restart does not start another", async () => {
     const path = join(mkdtempSync(join(tmpdir(), "cocore-accounts-")), "appview.db");
-    const HOUR = 60 * 60 * 1000;
     let clock = 1_800_000_000_000;
     const now = () => clock;
     const pds = fakePds();
@@ -1037,6 +1267,233 @@ describe("AccountFollower sweep", () => {
   });
 });
 
+// ------------------------------------------------- re-check schedule -------
+
+describe("AccountFollower re-check of set-aside accounts", () => {
+  const SIX_HOURS = 6 * HOUR;
+
+  it("is due once per interval whichever process is running, so restarts neither skip it nor repeat it", async () => {
+    const path = join(mkdtempSync(join(tmpdir(), "cocore-accounts-")), "appview.db");
+    const clock = testClock();
+    const pds = fakePds({ [ALICE]: ok(ALICE, false, "deactivated") });
+    const open = (store: Store) =>
+      new AccountFollower({
+        store,
+        deps: pds.deps,
+        retryDelaysMs: [],
+        recheckMs: SIX_HOURS,
+        now: clock.now,
+        log: () => {},
+      });
+    let store = new Store(path);
+    put(store, ALICE, RECEIPT, "r1");
+    put(store, BOB, RECEIPT, "r1");
+    let f = open(store);
+    f.hint(ALICE);
+    await f.idle();
+    expect(pds.asked).toEqual([ALICE]);
+    expect(f.getStats().lastRecheckAt).toBeNull();
+
+    // Never re-checked: due. Asked again right away: not due.
+    f.recheckIfDue();
+    f.recheckIfDue();
+    await f.idle();
+    expect(pds.asked).toEqual([ALICE, ALICE]);
+    expect(f.getStats().lastRecheckAt).toBe(new Date(clock.now()).toISOString());
+
+    // Sixty hours of deploys five hours apart: no process ever lives for
+    // the whole interval. Due at every second start.
+    for (let i = 0; i < 12; i++) {
+      await f.stop();
+      store.db.close();
+      clock.advance(5 * HOUR);
+      store = new Store(path);
+      f = open(store);
+      f.recheckIfDue();
+      await f.idle();
+    }
+    // Only the set-aside account, six more times.
+    expect(pds.asked).toEqual(Array.from({ length: 8 }, () => ALICE));
+    await f.stop();
+    store.db.close();
+  });
+
+  it("start() looks soon after starting, without waiting out the interval", async () => {
+    const store = newStore();
+    const uri = put(store, ALICE, RECEIPT, "r1");
+    const pds = fakePds({ [ALICE]: ok(ALICE, false, "deactivated") });
+    const setUp = follower(store, pds.deps).follower;
+    setUp.hint(ALICE);
+    await setUp.idle();
+    await setUp.stop();
+
+    // The account came back and nothing announced it.
+    pds.answers.set(ALICE, ok(ALICE, true));
+    const f = new AccountFollower({
+      store,
+      deps: pds.deps,
+      recheckMs: SIX_HOURS,
+      recheckDelayMs: 5,
+      log: () => {},
+    });
+    f.start();
+    expect(store.get(uri)).toBeNull();
+    await vi.waitFor(() => expect(store.get(uri)).not.toBeNull());
+    await f.stop();
+    store.db.close();
+  });
+
+  it("removes a deleted account's rows after the grace period with no event and no sweep", async () => {
+    const path = join(mkdtempSync(join(tmpdir(), "cocore-accounts-")), "appview.db");
+    const clock = testClock();
+    const pds = fakePds({ [ALICE]: xrpcError("RepoNotFound") });
+    const open = (store: Store) =>
+      new AccountFollower({
+        store,
+        deps: pds.deps,
+        retryDelaysMs: [],
+        recheckMs: SIX_HOURS,
+        now: clock.now,
+        log: () => {},
+      });
+    let store = new Store(path);
+    put(store, ALICE, RECEIPT, "r1");
+    let f = open(store);
+    f.hint(ALICE);
+    await f.idle();
+
+    // A deploy every five hours for eight days. A re-check is due at every
+    // second start: at 5 hours, 15, 25, and so on.
+    for (let hours = 5; hours <= 8 * 24; hours += 5) {
+      await f.stop();
+      store.db.close();
+      clock.advance(5 * HOUR);
+      store = new Store(path);
+      f = open(store);
+      f.recheckIfDue();
+      await f.idle();
+      // Kept for the whole grace period (168 hours), and removed at the
+      // first re-check after it, which is the one at 175.
+      expect(!store.tracksRepo(ALICE), `after ${hours} hours`).toBe(hours >= 175);
+    }
+    await f.stop();
+    store.db.close();
+  });
+
+  it("does nothing when the interval is 0", async () => {
+    const store = newStore();
+    put(store, ALICE, RECEIPT, "r1");
+    const pds = fakePds({ [ALICE]: ok(ALICE, false, "deactivated") });
+    const { follower: f } = follower(store, pds.deps);
+    f.hint(ALICE);
+    await f.idle();
+
+    f.start();
+    f.recheckIfDue();
+    await f.idle();
+    expect(pds.asked).toEqual([ALICE]);
+    await f.stop();
+    store.db.close();
+  });
+});
+
+// ------------------------------------------- the service's own accounts ----
+
+describe("the service's own accounts", () => {
+  const EXCHANGE = "did:plc:exchange00000000000000";
+  const SETTLEMENT = "dev.cocore.compute.settlement";
+
+  it.each([
+    ["has no such repo", xrpcError("RepoNotFound"), "deleted"],
+    ["is deleted", ok(EXCHANGE, false, "deleted"), "deleted"],
+    ["is taken down", ok(EXCHANGE, false, "takendown"), "takendown"],
+    ["is deactivated", ok(EXCHANGE, false, "deactivated"), "deactivated"],
+  ] as const)(
+    "stay served when their PDS says the account %s, and the answer is logged as an alarm",
+    async (_what, answer, says) => {
+      const store = newStore();
+      const rows = [put(store, EXCHANGE, SETTLEMENT, "s1"), put(store, EXCHANGE, SETTLEMENT, "s2")];
+      const pds = fakePds({ [EXCHANGE]: answer });
+      const clock = testClock();
+      const { follower: f, lines } = follower(store, pds.deps, {
+        now: clock.now,
+        exempt: [EXCHANGE],
+      });
+
+      f.hint(EXCHANGE);
+      await f.idle();
+      // And however long the PDS keeps saying so.
+      clock.advance(2 * GRACE);
+      f.hint(EXCHANGE);
+      await f.idle();
+
+      for (const uri of rows) expect(store.get(uri), uri).not.toBeNull();
+      expect(store.inactiveStatus(EXCHANGE)).toBeNull();
+      expect(setAsideCount(store, EXCHANGE)).toBe(0);
+      expect(f.getStats()).toMatchObject({ ownAccountAlarms: 2, setAside: 0, purged: 0 });
+      expect(lines.join("\n")).toContain(
+        `ALARM: ${EXCHANGE}, one of this service's own accounts, is ${says} at its PDS`,
+      );
+      expect(store.pendingAccountChecks()).toEqual([]);
+      store.db.close();
+    },
+  );
+
+  it("are left alone by a sweep too, which still acts on everyone else", async () => {
+    const store = newStore();
+    const settlement = put(store, EXCHANGE, SETTLEMENT, "s1");
+    const alice = put(store, ALICE, RECEIPT, "r1");
+    const pds = fakePds({
+      [EXCHANGE]: xrpcError("RepoNotFound"),
+      [ALICE]: xrpcError("RepoNotFound"),
+    });
+    const { follower: f } = sweeper(store, pds.deps, { exempt: [EXCHANGE] });
+
+    await f.sweep();
+
+    expect(store.get(settlement)).not.toBeNull();
+    expect(store.get(alice)).toBeNull();
+    expect(f.getStats()).toMatchObject({ ownAccountAlarms: 1, setAside: 1 });
+    store.db.close();
+  });
+
+  it("an own account whose PDS answers normally is just an active account", async () => {
+    const store = newStore();
+    put(store, EXCHANGE, SETTLEMENT, "s1");
+    const { follower: f, lines } = follower(store, fakePds().deps, { exempt: [EXCHANGE] });
+    f.hint(EXCHANGE);
+    await f.idle();
+    expect(f.getStats()).toMatchObject({ active: 1, ownAccountAlarms: 0 });
+    expect(lines).toEqual([]);
+    store.db.close();
+  });
+
+  it("rows set aside before the account was named as the service's own are served again at start", async () => {
+    const store = newStore();
+    const uri = put(store, EXCHANGE, SETTLEMENT, "s1");
+    const pds = fakePds({ [EXCHANGE]: ok(EXCHANGE, false, "suspended") });
+    const earlier = follower(store, pds.deps).follower;
+    earlier.hint(EXCHANGE);
+    await earlier.idle();
+    await earlier.stop();
+    expect(store.get(uri)).toBeNull();
+
+    // The same answer from the PDS, and now the account is exempt.
+    const { follower: f, lines } = follower(store, pds.deps, { exempt: [EXCHANGE] });
+    f.start();
+    await f.idle();
+
+    expect(store.get(uri)).not.toBeNull();
+    expect(store.inactiveStatus(EXCHANGE)).toBeNull();
+    expect(lines.join("\n")).toContain(
+      "1 rows that were set aside (as suspended) are served again",
+    );
+    expect(lines.join("\n")).toContain("ALARM");
+    await f.stop();
+    store.db.close();
+  });
+});
+
 // ---------------------------------------------- through the relay intake ---
 
 /** A WebSocket server, just enough of one to hand @atproto/sync the frames
@@ -1094,9 +1551,9 @@ async function fakeRelay() {
   };
 }
 
-async function relayHarness(store: Store, deps: AccountStatusDeps) {
+async function relayHarness(store: Store, deps: AccountStatusDeps, opts: FollowerTestOpts = {}) {
   const server = await fakeRelay();
-  const { follower: f } = follower(store, deps);
+  const { follower: f } = follower(store, deps, opts);
   const seen: string[] = [];
   const relay = new RelayFirehose({
     service: server.url,
@@ -1121,21 +1578,31 @@ async function relayHarness(store: Store, deps: AccountStatusDeps) {
 }
 
 describe("an account event from the relay", () => {
-  it("removes a deleted account's rows and nobody else's", async () => {
+  it("stops serving a deleted account's rows, then removes them and nobody else's", async () => {
     const store = newStore();
-    put(store, ALICE, PROFILE, "self");
-    put(store, ALICE, RECEIPT, "r1");
+    const aliceRows = [put(store, ALICE, PROFILE, "self"), put(store, ALICE, RECEIPT, "r1")];
     const bob = put(store, BOB, RECEIPT, "r1", { requester: ALICE });
     const pds = fakePds({ [ALICE]: xrpcError("RepoNotFound") });
-    const h = await relayHarness(store, pds.deps);
+    const clock = testClock();
+    const h = await relayHarness(store, pds.deps, { now: clock.now });
     try {
       h.server.send(await accountFrame({ seq: 1, did: ALICE, active: false, status: "deleted" }));
       await vi.waitFor(() => expect(h.seen).toEqual([ALICE]));
       await h.follower.idle();
 
-      expect(store.tracksRepo(ALICE)).toBe(false);
+      // Gone from every read at once; kept for the grace period.
+      for (const uri of aliceRows) expect(store.get(uri), uri).toBeNull();
+      expect(setAsideCount(store, ALICE)).toBe(2);
       expect(store.get(bob)).not.toBeNull();
       expect(pds.asked).toEqual([ALICE]);
+
+      clock.advance(GRACE);
+      h.follower.recheckInactive();
+      await h.follower.idle();
+
+      expect(store.tracksRepo(ALICE)).toBe(false);
+      expect(setAsideCount(store, ALICE)).toBe(0);
+      expect(store.get(bob)).not.toBeNull();
     } finally {
       await h.stop();
       store.db.close();
@@ -1229,12 +1696,12 @@ const noRecords: IntakeDeps = {
 async function jetstreamHarness(
   store: Store,
   deps: AccountStatusDeps,
-  opts: { shadow?: boolean; intakeDeps?: IntakeDeps } = {},
+  opts: { shadow?: boolean; intakeDeps?: IntakeDeps; now?: () => number } = {},
 ) {
   const sockets = fakeSockets();
   const firehose = new Firehose();
   new Indexer(store).subscribe(firehose);
-  const { follower: f } = follower(store, deps);
+  const { follower: f } = follower(store, deps, opts.now ? { now: opts.now } : {});
   f.subscribe(firehose);
   const intake = new JetstreamIntake({
     services: ["wss://jetstream.test/subscribe"],
@@ -1272,21 +1739,31 @@ describe("parseJetstreamEvent: account events", () => {
 });
 
 describe("an account event from Jetstream", () => {
-  it("removes a deleted account's rows and nobody else's", async () => {
+  it("stops serving a deleted account's rows, then removes them and nobody else's", async () => {
     const store = newStore();
-    put(store, ALICE, PROFILE, "self");
-    put(store, ALICE, RECEIPT, "r1");
+    const aliceRows = [put(store, ALICE, PROFILE, "self"), put(store, ALICE, RECEIPT, "r1")];
     const bob = put(store, BOB, RECEIPT, "r1", { requester: ALICE });
     const pds = fakePds({ [ALICE]: xrpcError("RepoNotFound") });
-    const h = await jetstreamHarness(store, pds.deps);
+    const clock = testClock();
+    const h = await jetstreamHarness(store, pds.deps, { now: clock.now });
 
     h.send(jetstreamAccountFrame(ALICE, false, "deleted"));
     await h.follower.idle();
 
-    expect(store.tracksRepo(ALICE)).toBe(false);
+    // Gone from every read at once; kept for the grace period.
+    for (const uri of aliceRows) expect(store.get(uri), uri).toBeNull();
+    expect(setAsideCount(store, ALICE)).toBe(2);
     expect(store.get(bob)).not.toBeNull();
     // The cursor moved past the event: the check is kept in the store.
     expect(h.intake.getStats().cursorUs).toBe(T0);
+
+    clock.advance(GRACE);
+    h.follower.recheckInactive();
+    await h.follower.idle();
+
+    expect(store.tracksRepo(ALICE)).toBe(false);
+    expect(setAsideCount(store, ALICE)).toBe(0);
+    expect(store.get(bob)).not.toBeNull();
     await h.intake.stop();
     store.db.close();
   });

@@ -15,6 +15,8 @@ const BOB = "did:plc:bob00000000000000000000";
 const RECEIPT = "dev.cocore.compute.receipt";
 const PROFILE = "dev.cocore.account.profile";
 const PROVIDER = "dev.cocore.compute.provider";
+const JOB = "dev.cocore.compute.job";
+const CAROL = "did:plc:carol0000000000000000000";
 
 function dbPath(): string {
   return join(mkdtempSync(join(tmpdir(), "cocore-standing-")), "appview.db");
@@ -302,6 +304,146 @@ describe("purging a deleted account", () => {
     expect(countIn(store, "records_set_aside", ALICE)).toBe(0);
     store.db.close();
   });
+
+  it("purgeForDid removes set-aside rows that name the DID, so they do not return with their owner", () => {
+    const store = new Store(dbPath());
+    // Bob is a provider. Two of his receipts name Alice, one names Carol.
+    const forAlice = put(store, BOB, RECEIPT, "r1", { requester: ALICE, provider: BOB });
+    const byAlice = put(store, BOB, RECEIPT, "r2", { requester: CAROL, provider: ALICE });
+    const forCarol = put(store, BOB, RECEIPT, "r3", { requester: CAROL, provider: BOB });
+    // Bob deactivates, so all three are set aside.
+    store.markRepoInactive(BOB, "deactivated");
+    drain((n) => store.setAsideRows(BOB, n));
+
+    // Alice wipes her data while Bob is away.
+    expect(store.purgeForDid(ALICE)).toBe(2);
+
+    // Bob returns. What named Alice does not come back with him.
+    drain((n) => store.restoreRows(BOB, n));
+    store.clearRepoInactive(BOB);
+    expect(store.get(forAlice)).toBeNull();
+    expect(store.get(byAlice)).toBeNull();
+    expect(store.get(forCarol)).not.toBeNull();
+    store.db.close();
+  });
+
+  it("purgeForDid leaves nothing about the DID in the standing tables", () => {
+    const store = new Store(dbPath());
+    put(store, ALICE, RECEIPT, "r1");
+    store.markRepoInactive(ALICE, "deactivated");
+    drain((n) => store.setAsideRows(ALICE, n));
+    store.queueAccountCheck(ALICE);
+    store.clearRepoInactive(BOB, true);
+    store.markRepoInactive(BOB, "suspended");
+    store.queueAccountCheck(BOB);
+
+    store.purgeForDid(ALICE);
+
+    expect(store.inactiveStatus(ALICE)).toBeNull();
+    expect(store.tracksRepo(ALICE)).toBe(false);
+    // Bob's marks are his own.
+    expect(store.inactiveRepos()).toEqual([BOB]);
+    expect(store.pendingAccountChecks()).toEqual([BOB]);
+    expect(store.restoredRepos()).toEqual([BOB]);
+
+    store.clearRepoInactive(ALICE, true);
+    store.purgeForDid(ALICE);
+    expect(store.restoredRepos()).toEqual([BOB]);
+    store.db.close();
+  });
+});
+
+describe("reading a set-aside row for settlement", () => {
+  it("getEvenIfSetAside finds it; get and the lists do not", () => {
+    const store = new Store(dbPath());
+    const job = put(store, ALICE, JOB, "j1", { model: "m" });
+    const served = store.get(job);
+    store.markRepoInactive(ALICE, "deactivated");
+    drain((n) => store.setAsideRows(ALICE, n));
+
+    expect(store.get(job)).toBeNull();
+    expect(store.listByCollection(JOB, 10)).toEqual([]);
+    expect(store.getEvenIfSetAside(job)).toEqual(served);
+    store.db.close();
+  });
+
+  it("prefers the served row, and finds nothing for a URI in neither table", () => {
+    const store = new Store(dbPath());
+    const job = put(store, ALICE, JOB, "j1", { v: "served" });
+    // A stale copy left in the set-aside table by some earlier fault.
+    store.db
+      .prepare(
+        `INSERT INTO records_set_aside (uri, cid, collection, repo, rkey, body)
+           VALUES (?, 'old', ?, ?, 'j1', '{"v":"aside"}')`,
+      )
+      .run(job, JOB, ALICE);
+
+    expect(store.getEvenIfSetAside(job)?.body).toEqual({ v: "served" });
+    expect(store.getEvenIfSetAside(`at://${ALICE}/${JOB}/none`)).toBeNull();
+    store.db.close();
+  });
+});
+
+describe("accounts whose rows came back", () => {
+  it("are listed once for the settlement pipeline, across a reopen, until it has looked", () => {
+    const path = dbPath();
+    const store = new Store(path);
+    store.markRepoInactive(ALICE, "deactivated");
+    store.markRepoInactive(BOB, "deactivated");
+    store.clearRepoInactive(ALICE, true);
+    store.clearRepoInactive(ALICE, true);
+    // Purged, not restored: nothing to look at.
+    store.clearRepoInactive(BOB);
+    expect(store.inactiveRepos()).toEqual([]);
+    store.db.close();
+
+    const reopened = new Store(path);
+    expect(reopened.restoredRepos()).toEqual([ALICE]);
+    reopened.clearRestoredRepo(ALICE);
+    expect(reopened.restoredRepos()).toEqual([]);
+    reopened.db.close();
+  });
+
+  it("listRepoRecords pages through one account's served records of one collection", () => {
+    const store = new Store(dbPath());
+    const mine = [1, 2, 3, 4, 5].map((n) => put(store, ALICE, RECEIPT, `r${n}`, { n }));
+    put(store, ALICE, PROFILE, "self");
+    put(store, BOB, RECEIPT, "r1");
+
+    const seen: string[] = [];
+    let after: number | null = 0;
+    let pages = 0;
+    while (after !== null) {
+      const page = store.listRepoRecords(ALICE, RECEIPT, after, 2);
+      seen.push(...page.records.map((r) => r.uri));
+      after = page.next;
+      pages += 1;
+    }
+    expect(seen).toEqual(mine);
+    expect(pages).toBe(3);
+    expect(store.listRepoRecords(ALICE, RECEIPT, 0, 10).records[0]?.body).toEqual({ n: 1 });
+
+    // Rows that are set aside are not served, so they are not listed.
+    store.markRepoInactive(ALICE, "deactivated");
+    drain((n) => store.setAsideRows(ALICE, n));
+    expect(store.listRepoRecords(ALICE, RECEIPT, 0, 10)).toEqual({ records: [], next: null });
+    store.db.close();
+  });
+
+  it("listRepoRecords reads through the repo index, without sorting", () => {
+    const store = new Store(dbPath());
+    const plan = store.db
+      .prepare(
+        `EXPLAIN QUERY PLAN
+           SELECT uri FROM records WHERE repo = ? AND rowid > ? AND collection = ?
+           ORDER BY rowid LIMIT ?`,
+      )
+      .all(ALICE, 0, RECEIPT, 10) as Array<{ detail: string }>;
+    const detail = plan.map((r) => r.detail).join(" | ");
+    expect(detail).toContain("records_repo");
+    expect(detail).not.toContain("TEMP B-TREE");
+    store.db.close();
+  });
 });
 
 describe("tracking and queued checks", () => {
@@ -320,17 +462,39 @@ describe("tracking and queued checks", () => {
     store.db.close();
   });
 
-  it("keeps the first `since` when an inactive account's status changes", () => {
+  it("remembers when a status was first seen, and starts again when the status changes", () => {
     const store = new Store(dbPath());
-    store.markRepoInactive(ALICE, "deactivated");
-    store.db
-      .prepare(`UPDATE inactive_repos SET since = '2026-01-01 00:00:00' WHERE did = ?`)
-      .run(ALICE);
-    store.markRepoInactive(ALICE, "takendown");
-    const row = store.db
-      .prepare(`SELECT status, since FROM inactive_repos WHERE did = ?`)
-      .get(ALICE);
-    expect(row).toEqual({ status: "takendown", since: "2026-01-01 00:00:00" });
+    const t0 = Date.UTC(2026, 11, 1);
+    const day = 24 * 60 * 60 * 1000;
+    expect(store.inactiveStanding(ALICE)).toBeNull();
+
+    store.markRepoInactive(ALICE, "deleted", t0);
+    // Marked again with the same status, as every later check does.
+    store.markRepoInactive(ALICE, "deleted", t0 + 3 * day);
+    expect(store.inactiveStanding(ALICE)).toEqual({ status: "deleted", sinceMs: t0 });
+
+    store.markRepoInactive(ALICE, "deactivated", t0 + 4 * day);
+    expect(store.inactiveStanding(ALICE)).toEqual({
+      status: "deactivated",
+      sinceMs: t0 + 4 * day,
+    });
+    store.markRepoInactive(ALICE, "deleted", t0 + 5 * day);
+    expect(store.inactiveStanding(ALICE)).toEqual({ status: "deleted", sinceMs: t0 + 5 * day });
+    expect(store.inactiveRepos("deleted")).toEqual([ALICE]);
+    expect(store.inactiveRepos("deactivated")).toEqual([]);
+    store.db.close();
+  });
+
+  it("reads a time SQLite wrote, and counts one it cannot read as no time at all", () => {
+    const store = new Store(dbPath());
+    store.markRepoInactive(ALICE, "deleted");
+    const set = (since: string) =>
+      store.db.prepare(`UPDATE inactive_repos SET since = ? WHERE did = ?`).run(since, ALICE);
+
+    set("2026-12-01 00:00:00");
+    expect(store.inactiveStanding(ALICE)?.sinceMs).toBe(Date.UTC(2026, 11, 1));
+    set("not a time");
+    expect(store.inactiveStanding(ALICE)?.sinceMs).toBe(0);
     store.db.close();
   });
 
@@ -354,7 +518,8 @@ describe("tracking and queued checks", () => {
     const old = new Store(path);
     const uri = put(old, ALICE, RECEIPT, "r1");
     old.db.exec(
-      `DROP TABLE records_set_aside; DROP TABLE inactive_repos; DROP TABLE account_checks;`,
+      `DROP TABLE records_set_aside; DROP TABLE inactive_repos; DROP TABLE account_checks;
+       DROP TABLE restored_repos;`,
     );
     old.db.close();
 
@@ -362,6 +527,7 @@ describe("tracking and queued checks", () => {
     expect(store.get(uri)).not.toBeNull();
     expect(store.tracksRepo(ALICE)).toBe(true);
     expect(store.inactiveRepos()).toEqual([]);
+    expect(store.restoredRepos()).toEqual([]);
     store.db.close();
   });
 });

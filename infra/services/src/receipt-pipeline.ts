@@ -53,6 +53,20 @@ import { metrics, record, runTracedPromise, type O11yRuntime } from "@cocore/o11
 interface PipelineStore {
   get(uri: string): IndexedRecord | null;
   listByCollection(collection: string, limit?: number): IndexedRecord[];
+  // The three below let a reconcile pass look at the receipts of accounts
+  // whose rows came back after being set aside (see `settleRestored`).
+  // Optional: a store without them has no such accounts.
+  /** Accounts whose rows were restored and not looked at since. */
+  restoredRepos?(): string[];
+  clearRestoredRepo?(did: string): void;
+  /** One page of an account's records in one collection; `next` is the
+   *  `after` of the following page, or null at the end. */
+  listRepoRecords?(
+    did: string,
+    collection: string,
+    after: number,
+    limit: number,
+  ): { records: IndexedRecord[]; next: number | null };
 }
 
 export interface ReceiptPipelineOptions {
@@ -150,6 +164,10 @@ export interface ReconcileSummary {
   /** How many entries were dropped from the in-memory rejected set at the
    *  start of this pass (only when `clearRejected` was requested). */
   clearedRejected: number;
+  /** Accounts whose rows had come back after being set aside, and whose
+   *  receipts this pass went over. Their unsettled receipts are counted in
+   *  `attempted` and the outcome counters like any other. */
+  restoredAccounts: number;
 }
 
 /** Options for a reconcile / backfill pass. Defaults reproduce the periodic
@@ -177,6 +195,9 @@ function collectionFromUri(uri: string): string {
 
 const DEFAULT_MAX_RETRIES = 8;
 const DEFAULT_RECONCILE_BATCH_SIZE = 200;
+const RECEIPT_COLLECTION = "dev.cocore.compute.receipt";
+/** Receipts read per page when going over a restored account. */
+const RESTORED_PAGE_SIZE = 500;
 const SETTLEMENT_SCAN_LIMIT = 5000;
 const RECENT_OUTCOMES_CAP = 200;
 const REJECTED_MEMORY_CAP = 10_000;
@@ -418,6 +439,7 @@ export function createReceiptPipeline(opts: ReceiptPipelineOptions): ReceiptPipe
       skippedRejected: 0,
       rejectedByCode: {},
       clearedRejected: 0,
+      restoredAccounts: 0,
     };
     // Backfill affordance: drop the in-memory "already rejected" set so
     // receipts a prior pass rejected get re-attempted (e.g. after deploying a
@@ -438,22 +460,18 @@ export function createReceiptPipeline(opts: ReceiptPipelineOptions): ReceiptPipe
       const uri = body?.receipt?.uri;
       if (typeof uri === "string") alreadySettled.add(uri);
     }
-    const limit = reconcileOpts.limit ?? reconcileBatchSize;
-    const receipts = opts.store.listByCollection("dev.cocore.compute.receipt", limit);
-    summary.scanned = receipts.length;
-    for (const r of receipts) {
-      if (alreadySettled.has(r.uri)) continue;
-      if (reconcileOpts.filter && !reconcileOpts.filter(r)) continue;
+    // One attempt, counted. Shared by the two walks below.
+    const attempt = async (r: IndexedRecord): Promise<void> => {
       if (rejectedReceipts.has(r.uri)) {
         summary.skippedRejected += 1;
-        continue;
+        return;
       }
       summary.attempted += 1;
       const outcome = await processReceipt(r, true).catch((e) => {
         log(`reconcile: receipt ${r.uri} threw: ${(e as Error).message}`);
         return undefined;
       });
-      if (!outcome) continue;
+      if (!outcome) return;
       if (outcome.kind === "settled" || outcome.kind === "duplicate") summary.settled += 1;
       else if (outcome.kind === "resolve-failed") summary.stillResolveFailed += 1;
       else if (outcome.kind === "rejected") {
@@ -466,8 +484,64 @@ export function createReceiptPipeline(opts: ReceiptPipelineOptions): ReceiptPipe
           summary.rejectedByCode[c] = (summary.rejectedByCode[c] ?? 0) + 1;
         }
       }
+    };
+
+    // A targeted backfill (a filter) stays on its target.
+    if (!reconcileOpts.filter) await settleRestored(alreadySettled, summary, attempt);
+
+    const limit = reconcileOpts.limit ?? reconcileBatchSize;
+    const receipts = opts.store.listByCollection(RECEIPT_COLLECTION, limit);
+    summary.scanned = receipts.length;
+    for (const r of receipts) {
+      if (alreadySettled.has(r.uri)) continue;
+      if (reconcileOpts.filter && !reconcileOpts.filter(r)) continue;
+      await attempt(r);
     }
     return summary;
+  }
+
+  /** Go over the receipts of every account whose rows came back after being
+   *  set aside, and attempt the ones that were never settled.
+   *
+   *  The index sets an account's rows aside while the account is inactive
+   *  at its PDS, and brings them back with the `indexed_at` they had. A
+   *  provider that returns after a week has receipts dated a week ago; the
+   *  walk below this one reads only the newest N receipts of the whole
+   *  index, so it would never reach them. The store lists each restored
+   *  account once, on disk, and the account stays listed until its receipts
+   *  have all been gone over, so a restart in between loses nothing. */
+  async function settleRestored(
+    alreadySettled: Set<string>,
+    summary: ReconcileSummary,
+    attempt: (r: IndexedRecord) => Promise<void>,
+  ): Promise<void> {
+    const store = opts.store;
+    if (!store.restoredRepos || !store.listRepoRecords || !store.clearRestoredRepo) return;
+    for (const did of store.restoredRepos()) {
+      let after: number | null = 0;
+      let seen = 0;
+      const before = summary.attempted;
+      while (after !== null) {
+        const page = store.listRepoRecords(did, RECEIPT_COLLECTION, after, RESTORED_PAGE_SIZE);
+        seen += page.records.length;
+        for (const r of page.records) {
+          // `alreadySettled` covers the newest settlements in the index;
+          // the exchange knows about every one it ever made. Passing by a
+          // settled receipt here keeps it from being counted and logged as
+          // a rejection.
+          if (alreadySettled.has(r.uri) || opts.exchange.isReceiptSettled?.(r.uri)) continue;
+          await attempt(r);
+        }
+        after = page.next;
+        // A busy provider has many pages. Let other work in between.
+        if (after !== null) await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+      store.clearRestoredRepo(did);
+      summary.restoredAccounts += 1;
+      log(
+        `reconcile: ${did} is served again; went over its ${seen} receipts, attempted ${summary.attempted - before} that had no settlement`,
+      );
+    }
   }
 
   function attach(): () => void {

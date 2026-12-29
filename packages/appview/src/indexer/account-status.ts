@@ -22,27 +22,41 @@
 //
 //   active                              rows that were set aside come back
 //   deactivated, suspended, takendown   rows are set aside: kept, not served
-//   deleted, or the PDS has no such     every row the account owns is
-//     repo (`RepoNotFound`)             deleted from the index
+//   deleted, or the PDS has no such     rows are set aside at once, and
+//     repo (`RepoNotFound`)             deleted from the index once the PDS
+//                                       has said so for the whole grace
+//                                       period
 //   anything else                       nothing changes
 //
-// The middle three can all be undone at the PDS, and nothing in this AppView
-// can re-read a whole repo to rebuild what a purge would have dropped. So
-// their rows are moved out of the served table instead of deleted (see
+// Nothing in this AppView can re-read a whole repo to rebuild what a purge
+// dropped, so rows are moved out of the served table instead of deleted (see
 // `records_set_aside` in store.ts) and moved back when the PDS says
 // `active` again. A forged or mistaken event therefore costs one request to
 // a PDS and changes nothing.
 //
 // The answer is the PDS's plain word over TLS. It is not a signed proof the
-// way a record's is: see docs/appview-intake.md, "Accounts".
+// way a record's is: see docs/appview-intake.md, "Accounts". A PDS that was
+// restored from an old backup, or answers for the wrong instance, says
+// `RepoNotFound` about an account that still exists. That is why no answer
+// deletes anything by itself: a deleted account's rows stop being served on
+// the first such answer, which nobody can tell from a purge, and are only
+// removed when the account's PDS still says so after the grace period
+// (days), with no other answer in between.
 //
 // Events are not enough on their own. An account that was already gone
 // when this code first ran never sends one, and an event can be lost in a
 // stream gap. So on a slow schedule the follower also sweeps: it asks about
-// every account the index serves rows for, one at a time. Nothing announced
-// what a sweep finds, so a sweep never deletes on a single answer: an
-// account it finds deleted is set aside, and deleted when a later look
-// agrees.
+// every account the index serves rows for, one at a time. And the accounts
+// whose rows are set aside are asked about again every few hours, which is
+// what brings back an account whose return was never announced and what
+// removes a deleted account's rows once the grace period is over. Both
+// schedules keep their last run in the store, so a process that restarts
+// often still runs them.
+//
+// The service's own accounts (the exchange's, the treasury's) are exempt:
+// whatever a PDS says about them, their rows stay served, and the answer is
+// logged as an alarm instead. Hiding the exchange's settlements because its
+// PDS misanswered during an incident would break settlement for everyone.
 
 import { IdResolver } from "@atproto/identity";
 import { makeRuntime, metrics, record, type O11yRuntime } from "@cocore/o11y";
@@ -71,6 +85,20 @@ const DEFAULT_BATCH_ROWS = 1_000;
  *  unreachable past the retry budget); this bounds how long such an account
  *  stays hidden. */
 const DEFAULT_RECHECK_MS = 6 * 60 * 60 * 1000;
+/** How long after `start()` the follower first looks at whether that
+ *  re-check is due. Short: it asks about a handful of accounts, and a
+ *  process that is restarted every few hours must still get to it. */
+const DEFAULT_RECHECK_DELAY_MS = 60 * 1000;
+/** How often a running process looks at whether the re-check is due. */
+const RECHECK_DUE_LOOK_MS = 15 * 60 * 1000;
+/** Store key for when the set-aside accounts were last asked about again
+ *  (unix ms). Kept in the store because an in-process timer never fires in
+ *  a process that is redeployed more often than the interval. */
+const RECHECK_AT_KEY = "account_recheck_ms";
+/** How long an account's PDS must have said "deleted" before its rows are
+ *  removed from the index. Until then they are set aside, where no read
+ *  serves them, so waiting shows nothing to anyone. */
+const DEFAULT_DELETE_GRACE_MS = 7 * 24 * 60 * 60 * 1000;
 /** A record arriving for a set-aside account prompts a new look, but not
  *  more often than this: a replay can deliver hundreds at once. */
 const RECORD_RECHECK_QUIET_MS = 60_000;
@@ -236,6 +264,16 @@ export interface AccountFollowerOpts {
   /** Interval between re-checks of every set-aside account. 0 turns the
    *  re-check off. */
   recheckMs?: number;
+  /** How long after `start()` to first look at whether a re-check is due. */
+  recheckDelayMs?: number;
+  /** How long an account's PDS must have said "deleted" before its rows
+   *  are removed. With 0 the second look that says so removes them; the
+   *  first never does. Default: seven days. */
+  deleteGraceMs?: number;
+  /** The service's own accounts (the exchange's, the treasury's). Their
+   *  rows are never set aside or removed, whatever a PDS says about them:
+   *  the answer is logged as an alarm instead. */
+  exempt?: Iterable<string>;
   /** Sweep every account the index serves when the last sweep finished
    *  longer ago than this. 0 (the default) never sweeps on a schedule. */
   sweepEveryMs?: number;
@@ -256,11 +294,15 @@ export interface AccountFollowerStats {
   active: number;
   /** Checks that found the account active and brought its rows back. */
   restored: number;
-  /** Checks that found the account inactive at its PDS, and a sweep's
-   *  first sight of a deleted one. */
+  /** Checks that found the account inactive at its PDS, or deleted there
+   *  with the grace period still running. */
   setAside: number;
-  /** Checks that found the account deleted. */
+  /** Checks that found the account still deleted after the grace period,
+   *  and removed its rows. */
   purged: number;
+  /** Checks that found one of the service's own accounts inactive or
+   *  deleted at its PDS. Nothing was changed; each one is logged. */
+  ownAccountAlarms: number;
   unclear: number;
   retried: number;
   /** Checks given up on because the PDS or PLC stayed unreachable: past the
@@ -271,6 +313,12 @@ export interface AccountFollowerStats {
   pending: number;
   /** Accounts whose rows are set aside right now. */
   inactiveAccounts: number;
+  /** Those of them whose PDS says they are deleted: their rows are removed
+   *  once that has lasted the grace period. */
+  deletedAccounts: number;
+  /** When the set-aside accounts were last asked about again, in this
+   *  process or an earlier one. Null if never. */
+  lastRecheckAt: string | null;
   sweep: {
     running: boolean;
     /** Sweeps that reached the end since this process started. */
@@ -291,9 +339,14 @@ interface Check {
   attempt: number;
   timer?: ReturnType<typeof setTimeout>;
   /** Asked by a sweep, and no event about the account has arrived since.
-   *  Such a check is tried once (the next sweep is its retry) and does not
-   *  delete on a first `deleted` answer. */
+   *  Such a check is tried once: the next sweep is its retry. */
   sweep: boolean;
+}
+
+function span(ms: number): string {
+  const hours = Math.round(ms / 3_600_000);
+  if (hours >= 48) return `${Math.round(hours / 24)} days`;
+  return hours === 1 ? "1 hour" : `${hours} hours`;
 }
 
 export class AccountFollower {
@@ -311,7 +364,10 @@ export class AccountFollower {
   /** When each set-aside account was last asked about because of a record,
    *  or last confirmed inactive. */
   private lastLookAt = new Map<string, number>();
-  private recheckTimer?: ReturnType<typeof setInterval>;
+  private recheckDelayMs: number;
+  private recheckTimers: Array<ReturnType<typeof setTimeout>> = [];
+  private deleteGraceMs: number;
+  private exempt: Set<string>;
   private sweepEveryMs: number;
   private sweepDelayMs: number;
   private sweepGapMs: number;
@@ -329,6 +385,7 @@ export class AccountFollower {
     restored: 0,
     setAside: 0,
     purged: 0,
+    ownAccountAlarms: 0,
     unclear: 0,
     retried: 0,
     dropped: 0,
@@ -339,7 +396,10 @@ export class AccountFollower {
     this.deps = opts.deps ?? defaultAccountStatusDeps();
     this.retryDelays = opts.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS;
     this.batchRows = Math.max(1, opts.batchRows ?? DEFAULT_BATCH_ROWS);
-    this.recheckMs = opts.recheckMs ?? DEFAULT_RECHECK_MS;
+    this.recheckMs = Math.max(0, opts.recheckMs ?? DEFAULT_RECHECK_MS);
+    this.recheckDelayMs = Math.max(0, opts.recheckDelayMs ?? DEFAULT_RECHECK_DELAY_MS);
+    this.deleteGraceMs = Math.max(0, opts.deleteGraceMs ?? DEFAULT_DELETE_GRACE_MS);
+    this.exempt = new Set(opts.exempt ?? []);
     this.sweepEveryMs = Math.max(0, opts.sweepEveryMs ?? 0);
     this.sweepDelayMs = Math.max(0, opts.sweepDelayMs ?? DEFAULT_SWEEP_DELAY_MS);
     this.sweepGapMs = Math.max(0, opts.sweepGapMs ?? DEFAULT_SWEEP_GAP_MS);
@@ -352,9 +412,18 @@ export class AccountFollower {
   start(): void {
     this.stopped = false;
     for (const did of this.store.pendingAccountChecks()) this.schedule(did);
-    if (this.recheckMs > 0 && !this.recheckTimer) {
-      this.recheckTimer = setInterval(() => this.recheckInactive(), this.recheckMs);
-      this.recheckTimer.unref();
+    // An account that became one of the service's own after its rows were
+    // set aside: look now, which brings them back.
+    for (const did of this.exempt) {
+      if (this.store.inactiveStatus(did) !== null) this.hint(did);
+    }
+    if (this.recheckMs > 0 && this.recheckTimers.length === 0) {
+      const look = () => this.recheckIfDue();
+      this.recheckTimers = [
+        setTimeout(look, this.recheckDelayMs),
+        setInterval(look, Math.min(this.recheckMs, RECHECK_DUE_LOOK_MS)),
+      ];
+      for (const timer of this.recheckTimers) timer.unref();
     }
     if (this.sweepEveryMs > 0 && this.sweepTimers.length === 0) {
       const look = () => this.sweepIfDue();
@@ -370,10 +439,9 @@ export class AccountFollower {
    *  and are picked up by the next `start()`. */
   async stop(): Promise<void> {
     this.stopped = true;
-    if (this.recheckTimer) clearInterval(this.recheckTimer);
-    this.recheckTimer = undefined;
     // clearTimeout ends an interval too.
-    for (const timer of this.sweepTimers) clearTimeout(timer);
+    for (const timer of [...this.recheckTimers, ...this.sweepTimers]) clearTimeout(timer);
+    this.recheckTimers = [];
     this.sweepTimers = [];
     this.wake?.();
     for (const check of this.checks.values()) {
@@ -422,6 +490,20 @@ export class AccountFollower {
     for (const did of this.store.inactiveRepos()) this.hint(did);
   }
 
+  /** Run `recheckInactive` unless one ran within the last `recheckMs`, in
+   *  this process or an earlier one. */
+  recheckIfDue(): void {
+    if (this.stopped || this.recheckMs <= 0) return;
+    const age = this.now() - this.lastRecheckMs();
+    // A time in the future (a clock that was set back) counts as due.
+    if (age >= 0 && age < this.recheckMs) return;
+    // Stamped before the answers are in. Each ask is written to the store
+    // as a check that is owed, so a restart resumes them and does not need
+    // the stamp to be missing.
+    this.store.setCursor(RECHECK_AT_KEY, String(this.now()));
+    this.recheckInactive();
+  }
+
   /** Start a sweep unless one is running or one finished within the last
    *  `sweepEveryMs`. */
   sweepIfDue(): void {
@@ -445,10 +527,13 @@ export class AccountFollower {
 
   getStats(): AccountFollowerStats {
     const finished = this.lastSweepFinishedMs();
+    const rechecked = this.lastRecheckMs();
     return {
       ...this.counts,
       pending: this.checks.size,
       inactiveAccounts: this.store.inactiveRepos().length,
+      deletedAccounts: this.store.inactiveRepos("deleted").length,
+      lastRecheckAt: rechecked > 0 ? new Date(rechecked).toISOString() : null,
       sweep: {
         running: this.sweeping !== undefined,
         completed: this.sweepsCompleted,
@@ -469,7 +554,15 @@ export class AccountFollower {
   }
 
   private lastSweepFinishedMs(): number {
-    const stored = Number(this.store.getCursor(SWEEP_FINISHED_KEY));
+    return this.storedMs(SWEEP_FINISHED_KEY);
+  }
+
+  private lastRecheckMs(): number {
+    return this.storedMs(RECHECK_AT_KEY);
+  }
+
+  private storedMs(key: string): number {
+    const stored = Number(this.store.getCursor(key));
     return Number.isFinite(stored) && stored > 0 ? stored : 0;
   }
 
@@ -561,7 +654,7 @@ export class AccountFollower {
     // still queued in the store for the next start.
     if (this.stopped) return;
     try {
-      await this.apply(did, standing, check.sweep);
+      await this.apply(did, standing);
     } catch (err) {
       // A store failure. The check stays queued in the store for the next
       // start; do not spin on it here.
@@ -578,7 +671,11 @@ export class AccountFollower {
     if (!check.sweep) this.store.clearAccountCheck(did);
   }
 
-  private async apply(did: string, standing: AccountStanding, sweep: boolean): Promise<void> {
+  private async apply(did: string, standing: AccountStanding): Promise<void> {
+    if (this.exempt.has(did)) {
+      await this.applyToOwnAccount(did, standing);
+      return;
+    }
     if (standing.kind === "active") {
       this.lastLookAt.delete(did);
       const was = this.store.inactiveStatus(did);
@@ -586,11 +683,7 @@ export class AccountFollower {
         this.tick("active");
         return;
       }
-      const rows = await this.drain(
-        (limit) => this.store.restoreRows(did, limit),
-        // The account is served again from here.
-        () => this.store.clearRepoInactive(did),
-      );
+      const rows = await this.restore(did);
       this.tick("restored");
       this.log(`accounts: ${did} is active again at its PDS (was ${was}); ${rows} rows restored`);
       return;
@@ -600,18 +693,26 @@ export class AccountFollower {
       return;
     }
     if (standing.kind === "deleted") {
-      // Nothing announced this deletion: a sweep found it. A PDS that was
-      // wiped, or is answering for the wrong accounts, says `RepoNotFound`
-      // as well, and a purge cannot be undone. So the first such answer
-      // only sets the rows aside. They are deleted when a later look (the
-      // re-check of set-aside accounts, or an account event) agrees.
-      if (sweep && this.store.inactiveStatus(did) !== "deleted") {
-        await this.setAside(did, "deleted", " until a second look agrees");
+      // A PDS that was restored from an old backup, or is answering for the
+      // wrong instance, says `RepoNotFound` about an account that still
+      // exists, and a purge cannot be undone. So no answer deletes anything
+      // by itself. The first one sets the rows aside, which already stops
+      // them being served. They are deleted when the account's PDS still
+      // says so after the grace period, and any other answer in between
+      // (active, or a status it can undo) starts the count again.
+      const held = this.store.inactiveStanding(did);
+      // A stored time that cannot be read counts as no time gone by.
+      const deletedForMs =
+        held?.status === "deleted" && held.sinceMs > 0 ? this.now() - held.sinceMs : -1;
+      if (deletedForMs < 0 || deletedForMs < this.deleteGraceMs) {
+        const wait =
+          this.deleteGraceMs > 0
+            ? ` until it has stayed deleted for ${span(this.deleteGraceMs)}`
+            : " until a second look agrees";
+        await this.setAside(did, "deleted", wait);
         return;
       }
       this.lastLookAt.delete(did);
-      // Hold anything that arrives during the purge out of the served table.
-      this.store.markRepoInactive(did, "deleted");
       const rows = await this.drain(
         (limit) => this.store.purgeRepoRows(did, limit),
         // No tombstone is kept: if the account ever exists again at its PDS,
@@ -619,18 +720,63 @@ export class AccountFollower {
         () => this.store.clearRepoInactive(did),
       );
       this.tick("purged");
-      this.log(`accounts: ${did} is deleted at its PDS; ${rows} rows removed from the index`);
+      this.log(
+        `accounts: ${did} has been deleted at its PDS for ${span(deletedForMs)}; ${rows} rows removed from the index`,
+      );
       return;
     }
     this.tick("unclear");
     this.log(`accounts: no usable status for ${did} from its PDS (${standing.detail}); no change`);
   }
 
+  /** One of the service's own accounts. Its rows are never hidden and never
+   *  removed on a PDS's word: an answer that would do either is an alarm
+   *  for a person to look at. */
+  private async applyToOwnAccount(did: string, standing: AccountStanding): Promise<void> {
+    const was = this.store.inactiveStatus(did);
+    if (was !== null) {
+      // Set aside before the account was exempt. Serve it again.
+      const rows = await this.restore(did);
+      this.log(
+        `accounts: ${did} is one of this service's own accounts; ${rows} rows that were set aside (as ${was}) are served again`,
+      );
+    }
+    if (standing.kind === "active") {
+      this.tick("active");
+      return;
+    }
+    if (standing.kind === "unclear") {
+      this.tick("unclear");
+      this.log(
+        `accounts: no usable status for ${did} from its PDS (${standing.detail}); no change`,
+      );
+      return;
+    }
+    const says = standing.kind === "deleted" ? "deleted" : standing.status;
+    this.tick("ownAccountAlarms");
+    this.log(
+      `accounts: ALARM: ${did}, one of this service's own accounts, is ${says} at its PDS. Its rows are still served and nothing was removed. Look at the account at its PDS.`,
+    );
+  }
+
+  /** Bring an account's set-aside rows back and serve it again. */
+  private restore(did: string): Promise<number> {
+    return this.drain(
+      (limit) => this.store.restoreRows(did, limit),
+      // The account is served again from here. Its receipts are listed for
+      // the settlement pipeline in the same step: a restored row keeps its
+      // indexed_at, so one that was never settled may sit outside the
+      // window the reconcile loop reads.
+      () => this.store.clearRepoInactive(did, true),
+    );
+  }
+
   private async setAside(did: string, status: string, note: string): Promise<void> {
     const was = this.store.inactiveStatus(did);
     // Mark first: from here on anything indexed for the account is set
-    // aside too, so the loop below ends with nothing of it served.
-    this.store.markRepoInactive(did, status);
+    // aside too, so the loop below ends with nothing of it served. The time
+    // only counts when the status is new.
+    this.store.markRepoInactive(did, status, this.now());
     const rows = await this.drain((limit) => this.store.setAsideRows(did, limit));
     this.lastLookAt.set(did, this.now());
     this.tick("setAside");
@@ -688,12 +834,22 @@ export class AccountFollower {
   }
 
   private tick(
-    outcome: "active" | "restored" | "setAside" | "purged" | "unclear" | "dropped",
+    outcome:
+      | "active"
+      | "restored"
+      | "setAside"
+      | "purged"
+      | "ownAccountAlarms"
+      | "unclear"
+      | "dropped",
   ): void {
     this.counts[outcome] += 1;
-    record(
-      runtime,
-      Metric.increment(metrics.intakeAccounts(outcome === "setAside" ? "set_aside" : outcome)),
-    );
+    const label =
+      outcome === "setAside"
+        ? "set_aside"
+        : outcome === "ownAccountAlarms"
+          ? "own_account"
+          : outcome;
+    record(runtime, Metric.increment(metrics.intakeAccounts(label)));
   }
 }

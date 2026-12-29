@@ -57,7 +57,7 @@ import {
   resolveExchangeAuthority,
 } from "./exchange-authority.ts";
 import { createReceiptPipeline, type ReconcileOptions } from "./receipt-pipeline.ts";
-import { makePdsBackedResolver } from "./resolve-record.ts";
+import { makePdsBackedResolver, settlementResolverStore } from "./resolve-record.ts";
 import { closeServer, createShutdown } from "./shutdown.ts";
 
 // Optional secret: read as Redacted (never serializes into logs/traces)
@@ -149,6 +149,9 @@ const CONFIG = Effect.runSync(
     intake: Config.string("COCORE_INTAKE").pipe(Config.withDefault("relay")),
     jetstreamUrl: Config.string("COCORE_JETSTREAM_URL").pipe(Config.withDefault("")),
     accountSweepHours: Config.integer("COCORE_ACCOUNT_SWEEP_HOURS").pipe(Config.withDefault(24)),
+    accountDeleteGraceDays: Config.integer("COCORE_ACCOUNT_DELETE_GRACE_DAYS").pipe(
+      Config.withDefault(7),
+    ),
     reconcileIntervalSeconds: Config.integer("COCORE_RECONCILE_INTERVAL_SECONDS").pipe(
       Config.withDefault(60),
     ),
@@ -399,19 +402,29 @@ async function main() {
   // 1'. Account standing. Whichever transport feeds the indexer also hands
   //     over the DID of every `#account` event it sees. Such an event is an
   //     unsigned hint, so the follower asks the account's own PDS and acts on
-  //     that answer: an inactive account's rows are set aside, a deleted
-  //     account's rows are removed, and rows set aside come back when the
-  //     PDS says the account is active again. It also resumes any check a
-  //     previous run left unfinished.
+  //     that answer: an inactive account's rows are set aside, and rows set
+  //     aside come back when the PDS says the account is active again. A
+  //     deleted account's rows are set aside too, and removed only once its
+  //     PDS has said "deleted" for COCORE_ACCOUNT_DELETE_GRACE_DAYS: a PDS
+  //     can be wrong about that for a while, and a removal cannot be undone.
+  //     It also resumes any check a previous run left unfinished.
   //
   //     An account that was already gone before this ran, or whose event
   //     was lost in a stream gap, never sends a hint. So the follower also
   //     sweeps every account the index serves, at most once per
-  //     COCORE_ACCOUNT_SWEEP_HOURS (0 turns it off). The time of the last
-  //     sweep is kept in the store, so a restart does not start another.
+  //     COCORE_ACCOUNT_SWEEP_HOURS (0 turns it off), and asks again about
+  //     the set-aside accounts every six hours. The time of the last run of
+  //     each is kept in the store, so a restart neither repeats one nor
+  //     postpones it.
+  //
+  //     The accounts this service writes as are exempt. Whatever a PDS says
+  //     about them, their rows stay served and the answer is logged as an
+  //     alarm: with the exchange's settlements hidden, nothing would settle.
   const accounts = new AccountFollower({
     store,
     sweepEveryMs: Math.max(0, CONFIG.accountSweepHours) * 60 * 60 * 1000,
+    deleteGraceMs: Math.max(0, CONFIG.accountDeleteGraceDays) * 24 * 60 * 60 * 1000,
+    exempt: [EXCHANGE_DID, TREASURY_DID, AUTORESPOND_PROVIDER_DID],
   });
   accounts.subscribe(firehose);
   accounts.start();
@@ -639,8 +652,15 @@ async function main() {
     // the record's PDS (the source of truth) and back-fills the cache, so a
     // dead relay or a dropped mirror hint can no longer strand a receipt in
     // resolve-failed forever (the 2026-06 settlement stall). See
-    // resolve-record.ts.
-    resolveRecord: makePdsBackedResolver({ store, runtime, log: (l) => console.error(l) }),
+    // resolve-record.ts. It reads through `settlementResolverStore`, which
+    // also sees the rows of an account that went inactive at its PDS after
+    // the work was done: its PDS refuses those records, and without them the
+    // provider would never be paid.
+    resolveRecord: makePdsBackedResolver({
+      store: settlementResolverStore(store),
+      runtime,
+      log: (l) => console.error(l),
+    }),
   });
   // Wrap publisher.publish so settlements re-enter the firehose for
   // any subscriber that watches it directly (tests, etc.).
@@ -733,7 +753,7 @@ async function main() {
       Effect.sync(() => {
         if (summary.attempted > 0) {
           console.error(
-            `reconcile: scanned ${summary.scanned} receipts, attempted ${summary.attempted}, settled ${summary.settled}, still resolve-failed ${summary.stillResolveFailed}, rejected ${summary.rejected}, skipped-terminal ${summary.skippedRejected}`,
+            `reconcile: scanned ${summary.scanned} receipts, attempted ${summary.attempted}, settled ${summary.settled}, still resolve-failed ${summary.stillResolveFailed}, rejected ${summary.rejected}, skipped-terminal ${summary.skippedRejected}, restored accounts ${summary.restoredAccounts}`,
           );
         }
       }),

@@ -52,12 +52,13 @@ before it answers.
 
 ## Settings
 
-| Variable                     | Meaning                                                                                                              |
-| ---------------------------- | -------------------------------------------------------------------------------------------------------------------- |
-| `COCORE_INTAKE`              | `relay`, `shadow` or `jetstream`.                                                                                    |
-| `COCORE_JETSTREAM_URL`       | Optional. Comma-separated Jetstream subscribe URLs, tried in rotation. Empty uses Bluesky's four public instances.   |
-| `COCORE_RELAY_URL`           | Unchanged. Ignored in `jetstream` mode.                                                                              |
-| `COCORE_ACCOUNT_SWEEP_HOURS` | Optional. Hours between sweeps of every served account's status (see Accounts). Default 24. `0` turns the sweep off. |
+| Variable                           | Meaning                                                                                                              |
+| ---------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `COCORE_INTAKE`                    | `relay`, `shadow` or `jetstream`.                                                                                    |
+| `COCORE_JETSTREAM_URL`             | Optional. Comma-separated Jetstream subscribe URLs, tried in rotation. Empty uses Bluesky's four public instances.   |
+| `COCORE_RELAY_URL`                 | Unchanged. Ignored in `jetstream` mode.                                                                              |
+| `COCORE_ACCOUNT_SWEEP_HOURS`       | Optional. Hours between sweeps of every served account's status (see Accounts). Default 24. `0` turns the sweep off. |
+| `COCORE_ACCOUNT_DELETE_GRACE_DAYS` | Optional. Days an account's PDS must have said "deleted" before its rows are removed (see Accounts). Default 7.      |
 
 The Jetstream cursor (unix microseconds) is stored under its own key in the
 AppView database, separate from the relay's sequence number. With no stored
@@ -80,21 +81,42 @@ holds rows for, the AppView resolves the account's DID document, asks the
 PDS named there for `com.atproto.sync.getRepoStatus`, and acts on that
 answer:
 
-| The PDS says                                | The index                                            |
-| ------------------------------------------- | ---------------------------------------------------- |
-| `active`                                    | serves the account's rows (set-aside rows come back) |
-| `deactivated`, `suspended` or `takendown`   | sets the rows aside: kept, served by no read         |
-| `deleted`, or it has no such repo           | deletes every row the account owns                   |
-| anything else, or the PDS cannot be reached | changes nothing (retried for about 23 minutes)       |
+| The PDS says                                | The index                                                                                   |
+| ------------------------------------------- | ------------------------------------------------------------------------------------------- |
+| `active`                                    | serves the account's rows (set-aside rows come back)                                        |
+| `deactivated`, `suspended` or `takendown`   | sets the rows aside: kept, served by no read                                                |
+| `deleted`, or it has no such repo           | sets the rows aside at once, and deletes them once the PDS has said so for the grace period |
+| anything else, or the PDS cannot be reached | changes nothing (retried for about 23 minutes)                                              |
 
 The middle three can be undone at the PDS, and moving an account between
 PDSes passes through `deactivated`. Nothing in the AppView can re-read a
 whole repo, so those rows are set aside rather than deleted and come back
 when the PDS says `active`. Records that arrive for a set-aside account are
-set aside too. A deletion removes the rows the account owns. Records other
-accounts wrote that mention it, such as the exchange's settlements, stay.
-Set-aside accounts are asked again every six hours, so a missed "active
-again" event is caught late rather than never.
+set aside too.
+
+No answer deletes anything by itself. A PDS that was restored from an old
+backup, or that answers for the wrong instance, says it has no such repo
+about an account that still exists, and a deletion from the index cannot be
+undone. So a deleted account's rows are set aside on the first such answer,
+which already takes them out of every read, and are deleted only when the
+PDS still says so `COCORE_ACCOUNT_DELETE_GRACE_DAYS` later (default 7). Any
+other answer in between starts the count again, and `active` brings the rows
+back. With `0` the second look that agrees deletes them; the first never
+does. A deletion removes the rows the account owns. Records other accounts
+wrote that mention it, such as the exchange's settlements, stay. "Wipe my
+data" does not wait: it removes the rows at once, set-aside ones included.
+
+Set-aside accounts are asked again every six hours. That is what catches a
+missed "active again" event, and what deletes a deleted account's rows once
+the grace period is over. The time of the last such look is stored, and a
+process looks one minute after boot whether one is due, so an AppView that
+is redeployed every few hours still gets to it.
+
+The accounts the service itself writes as (the exchange's and the
+treasury's) are exempt. Whatever a PDS says about them, their rows stay
+served, and the answer is logged as a line that starts `accounts: ALARM`
+and counted in `accounts.ownAccountAlarms`. With the exchange's settlements
+hidden, no receipt would verify as settled.
 
 Events alone miss two cases: an account that was already gone when the
 AppView first followed accounts, and an event lost in a stream gap. So the
@@ -104,10 +126,8 @@ whether a sweep is due comes five minutes after boot, and the time of the
 last sweep is stored, so a restart does not start another. A sweep costs one
 DID lookup and one `getRepoStatus` per account, at about two accounts a
 second, and an account event that arrives meanwhile waits behind one
-request at most. Nothing announced what a sweep finds, so a sweep never
-deletes on one answer: an account it finds deleted is set aside, and deleted
-when the next six-hourly look agrees. A PDS it cannot reach is asked again
-by the next sweep.
+request at most. What a sweep finds is acted on like an event's answer. A
+PDS it cannot reach is asked again by the next sweep.
 
 A forged or mistaken event costs one request to a PDS and changes nothing.
 An event for an account the index holds nothing for costs nothing.
@@ -119,13 +139,22 @@ over TLS from the host the DID document names. Whoever controls that host,
 or its DNS and certificate, can make the index drop an account's rows.
 Whoever controls only Jetstream or the relay cannot.
 
-The exchange resolves a receipt's job, payment authorization and
-attestation from the index, then from the PDS. Set-aside and deleted rows
-are in neither while the account is inactive, so a receipt that has not
-settled waits. Once the account is active again the reconcile loop settles
-it, if the payment authorization has not expired by then and the receipt is
-still among the newest the loop scans (`COCORE_RECONCILE_BATCH_SIZE`). If
-the account was deleted it never settles.
+Settlement still works across this. The exchange resolves a receipt's job,
+payment authorization and attestation from the index, then from the PDS,
+and a PDS refuses the records of an inactive account. So the settlement
+resolver, and nothing else, also reads rows that are set aside: a provider
+is paid for work it did even when the requester deactivated, was taken down
+or deleted the account right after dispatching. Once a deleted requester's
+rows are removed after the grace period, a receipt of theirs that has not
+settled by then never does.
+
+A provider's own receipts are set aside with it, so they are not attempted
+while it is inactive. They come back with the `indexed_at` they had, which
+can put them outside the newest receipts the reconcile loop reads
+(`COCORE_RECONCILE_BATCH_SIZE`). So each account whose rows come back is
+listed in the database, and the next reconcile pass goes over all of its
+receipts and attempts the ones with no settlement. Whether one then settles
+depends on its payment authorization, as for any late receipt.
 
 ## Checking it
 
@@ -158,9 +187,16 @@ curl -s https://appview.cocore.dev/xrpc/dev.cocore.admin.pipelineState | jq .int
   repo currently holds.
 - `accounts.setAside`, `accounts.restored` and `accounts.purged` count
   account checks that changed the index. `accounts.inactiveAccounts` is how
-  many accounts have rows set aside right now. `accounts.dropped` counts
-  checks given up on because the PDS stayed unreachable, with the account's
-  rows left as they were. Each also writes a line naming the account.
+  many accounts have rows set aside right now, and `accounts.deletedAccounts`
+  how many of those are deleted at their PDS and waiting out the grace
+  period. `accounts.dropped` counts checks given up on because the PDS
+  stayed unreachable, with the account's rows left as they were. Each also
+  writes a line naming the account.
+- `accounts.ownAccountAlarms` should be zero. Anything else means a PDS
+  said one of the service's own accounts is inactive or deleted. Nothing
+  was changed; look at that account.
+- `accounts.lastRecheckAt` is when the set-aside accounts were last asked
+  about again.
 - `accounts.sweep` says whether a sweep is running, how many accounts the
   latest one asked about (after a full sweep, how many accounts the index
   serves) and when one last finished.

@@ -278,10 +278,13 @@ CREATE TABLE IF NOT EXISTS cursor (
 );
 
 -- Rows of accounts that are inactive at their PDS (deactivated, suspended,
--- taken down). No read in this file looks here, so nothing of such an
--- account is served; the rows move back when its PDS says it is active
--- again, and are deleted when its PDS says the account is deleted. Same
--- columns as records, and indexed_at travels with the row.
+-- taken down, or deleted and still inside the grace period). No read that
+-- serves the index looks here, so nothing of such an account is served; the
+-- one read that does is getEvenIfSetAside, for settling work that was
+-- already done. The rows move back when the account's PDS says it is active
+-- again, and are deleted once its PDS has said "deleted" for the whole
+-- grace period. Same columns as records, and indexed_at travels with the
+-- row.
 CREATE TABLE IF NOT EXISTS records_set_aside (
   uri TEXT PRIMARY KEY,
   cid TEXT NOT NULL,
@@ -294,8 +297,9 @@ CREATE TABLE IF NOT EXISTS records_set_aside (
 CREATE INDEX IF NOT EXISTS records_set_aside_repo_idx ON records_set_aside(repo);
 
 -- One row per account whose rows are set aside, with the status its PDS
--- gave. While an account is listed here, upsert writes its rows to
--- records_set_aside.
+-- gave and when that status was first seen (an ISO time; it starts again
+-- when the status changes). While an account is listed here, upsert writes
+-- its rows to records_set_aside.
 CREATE TABLE IF NOT EXISTS inactive_repos (
   did TEXT PRIMARY KEY,
   status TEXT NOT NULL,
@@ -307,6 +311,16 @@ CREATE TABLE IF NOT EXISTS inactive_repos (
 CREATE TABLE IF NOT EXISTS account_checks (
   did TEXT PRIMARY KEY,
   queued_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Accounts whose rows came back to the served table and whose receipts the
+-- settlement pipeline has not looked at since. A restored row keeps its
+-- indexed_at, so a receipt that was never settled can sit outside the window
+-- the reconcile loop reads; the loop works through this list as well. Kept
+-- on disk so a restart between the restore and that look loses nothing.
+CREATE TABLE IF NOT EXISTS restored_repos (
+  did TEXT PRIMARY KEY,
+  restored_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 `;
 
@@ -369,6 +383,15 @@ function prepareMover(
   return (did, limit) => move.immediate(did, limit);
 }
 
+/** Read a stored time: an ISO string, or SQLite's `YYYY-MM-DD HH:MM:SS`
+ *  (UTC). 0 when it is neither. */
+function storedTimeMs(value: string): number {
+  const ms = Date.parse(value.includes("T") ? value : `${value.replace(" ", "T")}Z`);
+  return Number.isNaN(ms) ? 0 : ms;
+}
+
+type StoredRow = Omit<IndexedRecord, "body"> & { body: string };
+
 export class Store {
   readonly db: DB;
   /** Writes for an account in good standing: the table every read uses. */
@@ -376,6 +399,7 @@ export class Store {
   /** Writes for an account that is inactive at its PDS. */
   private setAside;
   private inactiveStatusStmt;
+  private markInactiveStmt;
   private hasServedRowStmt;
   private nextServedRepoStmt;
   private moveAside;
@@ -384,6 +408,9 @@ export class Store {
   private deleteStmt;
   private deleteSetAsideStmt;
   private getStmt;
+  private getSetAsideStmt;
+  private repoRecordsStmt;
+  private clearInactive;
   private getByCollectionStmt;
 
   constructor(path: string) {
@@ -392,7 +419,16 @@ export class Store {
     this.db.exec(SCHEMA);
     this.served = prepareWriter(this.db, "records");
     this.setAside = prepareWriter(this.db, "records_set_aside");
-    this.inactiveStatusStmt = this.db.prepare(`SELECT status FROM inactive_repos WHERE did = ?`);
+    this.inactiveStatusStmt = this.db.prepare(
+      `SELECT status, since FROM inactive_repos WHERE did = ?`,
+    );
+    this.markInactiveStmt = this.db.prepare(
+      `INSERT INTO inactive_repos (did, status, since) VALUES (@did, @status, @since)
+         ON CONFLICT(did) DO UPDATE SET
+           since = CASE WHEN inactive_repos.status = excluded.status
+                        THEN inactive_repos.since ELSE excluded.since END,
+           status = excluded.status`,
+    );
     this.hasServedRowStmt = this.db.prepare(`SELECT 1 FROM records WHERE repo = ? LIMIT 1`);
     this.nextServedRepoStmt = this.db.prepare(
       `SELECT repo FROM records WHERE repo > ? ORDER BY repo LIMIT 1`,
@@ -426,6 +462,26 @@ export class Store {
       `SELECT uri, cid, collection, repo, rkey, body, indexed_at as indexedAt
        FROM records WHERE uri = ?`,
     );
+    this.getSetAsideStmt = this.db.prepare(
+      `SELECT uri, cid, collection, repo, rkey, body, indexed_at as indexedAt
+       FROM records_set_aside WHERE uri = ?`,
+    );
+    // `repo = ? AND rowid > ?` is one range of records_repo_idx, in rowid
+    // order, so a page costs the rows it passes and no sort.
+    this.repoRecordsStmt = this.db.prepare(
+      `SELECT rowid AS rowid, uri, cid, collection, repo, rkey, body, indexed_at as indexedAt
+       FROM records WHERE repo = ? AND rowid > ? AND collection = ?
+       ORDER BY rowid LIMIT ?`,
+    );
+    const dropInactive = this.db.prepare(`DELETE FROM inactive_repos WHERE did = ?`);
+    const noteRestored = this.db.prepare(
+      `INSERT INTO restored_repos (did) VALUES (?)
+         ON CONFLICT(did) DO UPDATE SET restored_at = CURRENT_TIMESTAMP`,
+    );
+    this.clearInactive = this.db.transaction((did: string, restored: boolean) => {
+      dropInactive.run(did);
+      if (restored) noteRestored.run(did);
+    });
     this.getByCollectionStmt = this.db.prepare(
       `SELECT uri, cid, collection, repo, rkey, body, indexed_at as indexedAt
        FROM records WHERE collection = ?
@@ -450,20 +506,33 @@ export class Store {
    *    (e.g. autoresponder receipts referencing the user's job).
    *
    *  Used by the "Wipe my data" affordance on /api-keys. Returns
-   *  the number of rows removed. */
+   *  the number of rows removed.
+   *
+   *  The set-aside table gets the same three-way condition: a receipt that
+   *  names this DID in the repo of a provider that is inactive right now
+   *  would otherwise be served again when that provider returns. The DID's
+   *  own standing marks go too, so nothing about it is left behind. If its
+   *  account is inactive at its PDS, the next sweep or account event finds
+   *  that again. */
   purgeForDid(did: string): number {
-    const r = this.db
-      .prepare(
-        `DELETE FROM records
-           WHERE repo = ?
-              OR json_extract(body, '$.requester') = ?
-              OR json_extract(body, '$.provider') = ?`,
-      )
-      .run(did, did, did);
-    // Rows of this DID that are set aside would otherwise return with the
-    // account, after their owner asked for them to be wiped.
-    const aside = this.db.prepare(`DELETE FROM records_set_aside WHERE repo = ?`).run(did);
-    return r.changes + aside.changes;
+    const wipe = this.db.transaction(() => {
+      let removed = 0;
+      for (const table of ["records", "records_set_aside"] as const) {
+        removed += this.db
+          .prepare(
+            `DELETE FROM ${table}
+               WHERE repo = ?
+                  OR json_extract(body, '$.requester') = ?
+                  OR json_extract(body, '$.provider') = ?`,
+          )
+          .run(did, did, did).changes;
+      }
+      for (const table of ["inactive_repos", "account_checks", "restored_repos"] as const) {
+        this.db.prepare(`DELETE FROM ${table} WHERE did = ?`).run(did);
+      }
+      return removed;
+    });
+    return wipe.immediate();
   }
 
   // ---- account standing ---------------------------------------------------
@@ -485,15 +554,25 @@ export class Store {
   /** The status the account's PDS gave when its rows were set aside, or
    *  null for an account that is served normally. */
   inactiveStatus(did: string): string | null {
-    const row = this.inactiveStatusStmt.get(did) as { status: string } | undefined;
-    return row?.status ?? null;
+    return this.inactiveStanding(did)?.status ?? null;
   }
 
-  /** Every account whose rows are set aside. */
-  inactiveRepos(): string[] {
-    const rows = this.db.prepare(`SELECT did FROM inactive_repos ORDER BY did`).all() as Array<{
-      did: string;
-    }>;
+  /** The same, with when that status was first seen (unix ms). The time
+   *  starts again whenever the status changes. */
+  inactiveStanding(did: string): { status: string; sinceMs: number } | null {
+    const row = this.inactiveStatusStmt.get(did) as { status: string; since: string } | undefined;
+    return row ? { status: row.status, sinceMs: storedTimeMs(row.since) } : null;
+  }
+
+  /** Every account whose rows are set aside, or only those with one status. */
+  inactiveRepos(status?: string): string[] {
+    const rows = (
+      status === undefined
+        ? this.db.prepare(`SELECT did FROM inactive_repos ORDER BY did`).all()
+        : this.db
+            .prepare(`SELECT did FROM inactive_repos WHERE status = ? ORDER BY did`)
+            .all(status)
+    ) as Array<{ did: string }>;
     return rows.map((r) => r.did);
   }
 
@@ -507,24 +586,53 @@ export class Store {
   }
 
   /** Start setting an account's rows aside. From here on `upsert` writes
-   *  this account's rows to the set-aside table. `since` keeps the time of
-   *  the first mark, so a change from one inactive status to another does
-   *  not make the account look newly gone. */
-  markRepoInactive(did: string, status: string): void {
-    this.db
-      .prepare(
-        `INSERT INTO inactive_repos (did, status) VALUES (?, ?)
-           ON CONFLICT(did) DO UPDATE SET status = excluded.status`,
-      )
-      .run(did, status);
+   *  this account's rows to the set-aside table. `atMs` is recorded as when
+   *  this status was first seen; marking again with the same status keeps
+   *  the earlier time, and a different status starts it again. That time is
+   *  what a deleted account's grace period is counted from. */
+  markRepoInactive(did: string, status: string, atMs: number = Date.now()): void {
+    this.markInactiveStmt.run({ did, status, since: new Date(atMs).toISOString() });
   }
 
   /** The account is served normally again (or is gone). Call it in the same
    *  synchronous step as the `restoreRows` / `purgeRepoRows` that returned
    *  0: a write that lands between the two would be set aside with nothing
-   *  left to bring it back. */
-  clearRepoInactive(did: string): void {
-    this.db.prepare(`DELETE FROM inactive_repos WHERE did = ?`).run(did);
+   *  left to bring it back. With `restored`, the account is also listed for
+   *  the settlement pipeline to look at its receipts (see restored_repos),
+   *  in the same transaction. */
+  clearRepoInactive(did: string, restored = false): void {
+    this.clearInactive.immediate(did, restored);
+  }
+
+  /** Accounts whose rows were restored and whose receipts the settlement
+   *  pipeline has not looked at since, oldest first. */
+  restoredRepos(): string[] {
+    const rows = this.db
+      .prepare(`SELECT did FROM restored_repos ORDER BY restored_at, did`)
+      .all() as Array<{ did: string }>;
+    return rows.map((r) => r.did);
+  }
+
+  /** The pipeline has looked at this restored account's receipts. */
+  clearRestoredRepo(did: string): void {
+    this.db.prepare(`DELETE FROM restored_repos WHERE did = ?`).run(did);
+  }
+
+  /** One page of the records an account has in one collection, in the order
+   *  they were stored. Pass the previous page's `next` as `after` (0 for
+   *  the first page); `next` is null once there is no further page. */
+  listRepoRecords(
+    did: string,
+    collection: string,
+    after: number,
+    limit: number,
+  ): { records: IndexedRecord[]; next: number | null } {
+    const rows = this.repoRecordsStmt.all(did, after, collection, limit) as Array<
+      StoredRow & { rowid: number }
+    >;
+    const records = rows.map(({ rowid: _rowid, ...r }) => ({ ...r, body: JSON.parse(r.body) }));
+    const last = rows.at(-1);
+    return { records, next: last && rows.length === limit ? last.rowid : null };
   }
 
   /** Move up to `limit` of an account's served rows to the set-aside table.
@@ -650,9 +758,19 @@ export class Store {
   }
 
   get(uri: string): IndexedRecord | null {
-    const row = this.getStmt.get(uri) as
-      | (Omit<IndexedRecord, "body"> & { body: string })
-      | undefined;
+    const row = this.getStmt.get(uri) as StoredRow | undefined;
+    if (!row) return null;
+    return { ...row, body: JSON.parse(row.body) };
+  }
+
+  /** `get`, and failing that the copy that is set aside because its account
+   *  is inactive at its PDS. For the settlement resolver ONLY: a provider
+   *  that did the work is still owed for it when the requester's account
+   *  went inactive afterwards, and the requester's PDS no longer hands out
+   *  the job and payment authorization that prove it. Nothing that serves
+   *  the index may call this. */
+  getEvenIfSetAside(uri: string): IndexedRecord | null {
+    const row = (this.getStmt.get(uri) ?? this.getSetAsideStmt.get(uri)) as StoredRow | undefined;
     if (!row) return null;
     return { ...row, body: JSON.parse(row.body) };
   }
