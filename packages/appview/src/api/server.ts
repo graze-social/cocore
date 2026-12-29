@@ -27,6 +27,7 @@ import {
 import { buildDevicePairRouter } from "../devicepair/routes.ts";
 import { parseReturnHosts, parseTrustedProxyHops } from "../devicepair/pair-meta.ts";
 import { PairStore } from "../devicepair/pair-store.ts";
+import { Indexer } from "../indexer/index.ts";
 import { buildInferenceRouter } from "../inference/routes.ts";
 import { AccountStore } from "../operational/account-store.ts";
 import { buildInternalPdsRouter, buildPdsRouter, buildProxyAliasRouter } from "../pds/write.ts";
@@ -45,7 +46,8 @@ export interface BuildServerOptions {
   /** This AppView's service DID — the `aud` that account.* service-auth
    *  JWTs must target. Required to enable the account methods. */
   appviewDid?: string;
-  /** Bridge base URL for the best-effort cache mirror on PDS writes. */
+  /** Bridge base URL, for the ledger reads behind `/api/agent/status`. PDS
+   *  writes do not go through it: they update this AppView's index directly. */
   bridgeUrl?: string;
   /** Shared secret the console presents to hand off a freshly minted
    *  OAuth session (`POST /internal/oauth-session`). When unset, the
@@ -335,8 +337,12 @@ function buildAppviewRouters(
 
   // PDS-write executor + its `/api/pds/*` alias (a paired agent's apiBase
   // points at this AppView and appends `/api/pds/...`).
+  // The write routes apply each write to the index these routers read from,
+  // through the same validating Indexer the wire intake feeds.
+  const index = new Indexer(store);
+
   if (opts.accountStore && oauth) {
-    const pctx = { accounts: opts.accountStore, oauth, bridgeUrl: opts.bridgeUrl };
+    const pctx = { accounts: opts.accountStore, oauth, index };
     const pds = buildPdsRouter(pctx);
     routers.push(pds, pds.pipe(HttpRouter.prefixAll("/api")));
     // Deprecated legacy alias: agents still on the pre-cutover
@@ -380,7 +386,7 @@ function buildAppviewRouters(
         appviewDid: opts.appviewDid,
         advisorUrl: opts.advisorUrl,
         exchangeDid: opts.exchangeDid ?? "did:web:exchange.local",
-        bridgeUrl: opts.bridgeUrl,
+        index,
       }),
     );
     console.error("appview: inference.dispatch endpoint enabled");

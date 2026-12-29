@@ -84,13 +84,20 @@ export const relayEvents = relayEventsSeen;
  *  normal in small numbers. "rejected" (a proof that does not verify) and
  *  "dropped" (PDS unreachable past the retry budget) each mean a record was
  *  NOT indexed; "gap" means the stored cursor was older than the Jetstream
- *  instance retains. Any of those three is worth a look. */
+ *  instance retains. Any of those three is worth a look.
+ *
+ *  Delete hints tick here too. "deleted" is the healthy path: the author's
+ *  repo provably holds nothing at that path, and the indexed row is dropped.
+ *  "unproven" means the PDS served no proof either way, so the row was left
+ *  in place; a steady count is a PDS that cannot prove absence. */
 const intakeOutcomes = Metric.counter("cocore.intake.records", {
   description: "Jetstream intake hints by outcome",
 });
 
 /** Counter for Jetstream intake outcomes, tagged by outcome. */
-export function intakeRecords(outcome: "verified" | "superseded" | "rejected" | "dropped" | "gap") {
+export function intakeRecords(
+  outcome: "verified" | "superseded" | "rejected" | "dropped" | "gap" | "deleted" | "unproven",
+) {
   return intakeOutcomes.pipe(Metric.tagged("outcome", outcome));
 }
 
@@ -144,14 +151,16 @@ export function oauthRestoreFailed(reason: "needs_reauth" | "transient" | "unkno
   return oauthRestoreFailures.pipe(Metric.tagged("reason", reason));
 }
 
-/** Best-effort AppView→bridge mirror publish failures. The mirror is a cache
- *  hint backed by the relay, but when BOTH fail a record never gets indexed;
- *  counting the failures turns a previously-silent gap into a signal. */
+/** Writes the AppView's PDS-write routes could not apply to its own index
+ *  (a create, update or delete that reached the PDS and then failed to reach
+ *  the store). The wire intake is the backstop, but when BOTH fail the index
+ *  stays wrong; counting the failures turns a silent gap into a signal. The
+ *  name dates from when these writes went to the bridge over HTTP. */
 const mirrorFailures = Metric.counter("cocore.mirror.failed", {
-  description: "AppView→bridge mirror publish failures",
+  description: "PDS writes the AppView could not apply to its own index",
 });
 
-/** Counter for mirror publish failures. */
+/** Counter for index writes that failed after their PDS write succeeded. */
 export const mirrorFailed = mirrorFailures;
 
 /** Exchange app-password session lifecycle events. The exchange writes its own

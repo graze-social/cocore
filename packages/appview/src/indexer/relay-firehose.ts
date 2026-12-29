@@ -9,7 +9,9 @@
 // project leans on.
 //
 // Each #commit event carries an array of ops; we filter to cocore
-// collections and convert into IndexedRecord shapes.
+// collections and convert creates and updates into IndexedRecord shapes,
+// and deletes into RecordDeletion shapes, so the index stops holding a
+// record its author removed.
 
 import {
   Firehose as AtFirehose,
@@ -24,6 +26,7 @@ import {
   type CollectionId,
   type Firehose as CocoreFirehose,
   type IndexedRecord,
+  type RecordDeletion,
 } from "@cocore/sdk";
 import { Effect, Fiber, Metric, Schedule } from "effect";
 
@@ -191,15 +194,10 @@ export class RelayFirehose {
       // (filtered commits never reach `handleEvent`).
       excludeIdentity: true,
       handleEvent: async (evt: AtEvent) => {
-        if (evt.event === "create" || evt.event === "update") {
+        if (evt.event === "create" || evt.event === "update" || evt.event === "delete") {
           const commit = evt as AtCommitEvt;
           if (!COLLECTION_SET.has(commit.collection)) return;
-          const rec = toCocoreIndexedRecord(commit);
-          if (opts.onRecord) {
-            const at = commit.time ? Date.parse(commit.time) : Number.NaN;
-            opts.onRecord(rec, Number.isFinite(at) ? at : Date.now());
-          }
-          await opts.out.dispatch(rec);
+          await dispatchRelayCommit(commit, opts.out, opts.onRecord);
         }
         // #identity, #account and #sync events are not indexed.
         const seq = (evt as { seq?: number }).seq;
@@ -334,7 +332,11 @@ export class RelayFirehose {
   }
 }
 
-interface AtCommitEvt {
+/** One op of a relay commit, as @atproto/sync hands it over. In production
+ *  (`unauthenticatedCommits: false`) the library has already checked the op
+ *  against the commit's signed MST: a create or update holds that CID at that
+ *  path, and a delete holds nothing there. */
+export interface AtCommitEvt {
   event: "create" | "update" | "delete";
   did: string;
   collection: string;
@@ -344,6 +346,35 @@ interface AtCommitEvt {
   uri?: { toString(): string };
   /** RFC3339 time the relay stamped on the event. */
   time?: string;
+}
+
+/** Fan one cocore commit op into the cocore Firehose: a create or update as
+ *  a record, a delete as a deletion. Exported so the routing is testable
+ *  without a relay socket. */
+export async function dispatchRelayCommit(
+  commit: AtCommitEvt,
+  out: CocoreFirehose,
+  onRecord?: (rec: IndexedRecord, eventTimeMs: number) => void,
+): Promise<void> {
+  if (commit.event === "delete") {
+    await out.dispatchDelete(toCocoreDeletion(commit));
+    return;
+  }
+  const rec = toCocoreIndexedRecord(commit);
+  if (onRecord) {
+    const at = commit.time ? Date.parse(commit.time) : Number.NaN;
+    onRecord(rec, Number.isFinite(at) ? at : Date.now());
+  }
+  await out.dispatch(rec);
+}
+
+function toCocoreDeletion(evt: AtCommitEvt): RecordDeletion {
+  return {
+    uri: evt.uri ? evt.uri.toString() : `at://${evt.did}/${evt.collection}/${evt.rkey}`,
+    collection: evt.collection,
+    repo: evt.did,
+    rkey: evt.rkey,
+  };
 }
 
 function toCocoreIndexedRecord(evt: AtCommitEvt): IndexedRecord {

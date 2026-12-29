@@ -24,7 +24,7 @@ function newStore(): Store {
   return new Store(join(dir, "appview.db"));
 }
 
-test("record published to a real PDS reaches the Indexer via the relay firehose", async () => {
+test("record published to a real PDS reaches the Indexer via the relay firehose, and leaves it when deleted", async () => {
   const net = await TestNetworkNoAppView.create({});
   try {
     // 1. Stand up the AppView side: an in-process cocore Firehose
@@ -98,6 +98,22 @@ test("record published to a real PDS reaches the Indexer via the relay firehose"
     const body = row.body as { machineLabel: string; chip: string };
     assert.equal(body.machineLabel, "M3 Max test rig");
     assert.equal(body.chip, "Apple M3 Max");
+
+    // 4. Delete the record on the PDS. The #commit's delete op has to take
+    //    the row out of the index: before, the relay intake ignored deletes
+    //    and a removed record was served from the index for good.
+    await agent.com.atproto.repo.deleteRecord({
+      repo: agent.session!.did,
+      collection: "dev.cocore.compute.provider",
+      rkey: expectedUri.split("/").pop()!,
+    });
+    const goneBy = Date.now() + 5000;
+    while (Date.now() < goneBy && indexer.store.get(expectedUri)) await sleep(50);
+    assert.equal(
+      indexer.store.get(expectedUri),
+      null,
+      `Indexer still holds ${expectedUri} 5s after it was deleted from the PDS`,
+    );
 
     await relay.stop();
   } finally {

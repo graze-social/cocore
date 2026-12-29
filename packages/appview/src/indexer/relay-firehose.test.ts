@@ -14,11 +14,15 @@ import { Firehose } from "@cocore/sdk";
 import { describe, expect, it, vi } from "vitest";
 import { Effect, Schedule } from "effect";
 
+import { Store } from "../store.ts";
+import { Indexer } from "./index.ts";
 import {
   RelayFirehose,
   RelayStreamEnded,
   describeRelayError,
+  dispatchRelayCommit,
   superviseRelay,
+  type AtCommitEvt,
 } from "./relay-firehose.ts";
 
 describe("superviseRelay", () => {
@@ -126,5 +130,82 @@ describe("RelayFirehose.stop", () => {
       for (const socket of sockets) socket.destroy();
       await new Promise((r) => server.close(r));
     }
+  });
+});
+
+// The relay hands over every op of a commit already checked against the
+// commit's signed MST. Creates and updates were indexed; deletes were dropped
+// on the floor, so a record removed from its repo stayed in the index for
+// good. These drive the op routing straight into a real Indexer and Store.
+describe("dispatchRelayCommit", () => {
+  const DID = "did:plc:provider";
+  const PROFILE = "dev.cocore.account.profile";
+
+  function setup() {
+    const store = new Store(":memory:");
+    const out = new Firehose();
+    new Indexer(store).subscribe(out);
+    return { store, out };
+  }
+
+  function commit(event: AtCommitEvt["event"], rkey: string, record?: unknown): AtCommitEvt {
+    return {
+      event,
+      did: DID,
+      collection: PROFILE,
+      rkey,
+      // @atproto/sync hands over an AtUri; all the intake needs is toString().
+      uri: { toString: () => `at://${DID}/${PROFILE}/${rkey}` },
+      time: "2026-12-28T12:00:00.000Z",
+      ...(event === "delete" ? {} : { cid: { toString: () => `bafy-${rkey}` }, record }),
+    };
+  }
+
+  it("removes the indexed row when the commit deletes the record", async () => {
+    const { store, out } = setup();
+    await dispatchRelayCommit(commit("create", "a", { displayName: "A" }), out);
+    await dispatchRelayCommit(commit("create", "b", { displayName: "B" }), out);
+    expect(store.get(`at://${DID}/${PROFILE}/a`)).not.toBeNull();
+
+    await dispatchRelayCommit(commit("delete", "a"), out);
+
+    expect(store.get(`at://${DID}/${PROFILE}/a`)).toBeNull();
+    // Only the deleted record goes.
+    expect(store.get(`at://${DID}/${PROFILE}/b`)).not.toBeNull();
+  });
+
+  it("indexes the record again when it is re-created after a delete", async () => {
+    const { store, out } = setup();
+    await dispatchRelayCommit(commit("create", "a", { displayName: "A" }), out);
+    await dispatchRelayCommit(commit("delete", "a"), out);
+    await dispatchRelayCommit(commit("create", "a", { displayName: "A again" }), out);
+
+    expect(store.get(`at://${DID}/${PROFILE}/a`)?.body).toEqual({ displayName: "A again" });
+  });
+
+  it("reports creates and updates to onRecord with the relay's event time, and not deletes", async () => {
+    const { out } = setup();
+    const seen: [string, number][] = [];
+    const onRecord = (rec: { uri: string }, at: number) => void seen.push([rec.uri, at]);
+
+    await dispatchRelayCommit(commit("create", "a", {}), out, onRecord);
+    await dispatchRelayCommit(commit("update", "a", {}), out, onRecord);
+    await dispatchRelayCommit(commit("delete", "a"), out, onRecord);
+
+    const at = Date.parse("2026-12-28T12:00:00.000Z");
+    expect(seen).toEqual([
+      [`at://${DID}/${PROFILE}/a`, at],
+      [`at://${DID}/${PROFILE}/a`, at],
+    ]);
+  });
+
+  it("builds the uri from the op when the event carries none", async () => {
+    const { store, out } = setup();
+    await dispatchRelayCommit(commit("create", "a", {}), out);
+    const { uri: _uri, ...bare } = commit("delete", "a");
+
+    await dispatchRelayCommit(bare, out);
+
+    expect(store.get(`at://${DID}/${PROFILE}/a`)).toBeNull();
   });
 });

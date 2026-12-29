@@ -30,6 +30,26 @@ from the verified block, so both transports index identical bytes. A
 misbehaving Jetstream can withhold hints. It cannot make the AppView index a
 record its author did not sign.
 
+## Deletes
+
+Both transports remove a record from the index when its author deletes it.
+
+The relay delivers a delete as an op of a signed commit, checked the same way
+as a create: the commit's tree must hold nothing at that path.
+
+A Jetstream delete event is a hint, like every other Jetstream event. The
+intake asks the author's PDS for the same proof and removes the row only when
+the signed commit shows nothing at that path. `com.atproto.sync.getRecord`
+answers a missing record with exactly that proof. So a forged delete event
+cannot remove a record its author still holds. If the PDS serves no proof at
+all (the repo is gone or taken down, or the PDS answers a missing record with
+an error instead of a proof), the row is left in place and the hint is counted
+as `unproven`.
+
+Records written or deleted through the AppView's own write routes
+(`/api/pds/*`) do not wait for either transport: the route updates the index
+before it answers.
+
 ## Settings
 
 | Variable                     | Meaning                                                                                                              |
@@ -116,11 +136,19 @@ curl -s https://appview.cocore.dev/xrpc/dev.cocore.admin.pipelineState | jq .int
 - `jetstream.verified` counts records indexed (or, in shadow mode, that would
   have been).
 - `jetstream.superseded` counts hints whose record was updated or deleted
-  before the proof was fetched. Small numbers are normal.
+  before the proof was fetched, and delete hints for a path that holds a
+  record again. Small numbers are normal.
+- `jetstream.deleted` counts delete hints that removed a record from the
+  index (or, in shadow mode, that would have).
+- `jetstream.unproven` counts delete hints that removed nothing because the
+  PDS served no proof that the record is gone. Each writes an error line
+  naming the record. A steady count from one PDS means records deleted there
+  stay in the index.
 - `jetstream.rejected`, `jetstream.dropped` and `jetstream.gaps` each mean a
-  record was not indexed: a proof that did not verify, a PDS that stayed
-  unreachable for about 23 minutes, or a stored cursor older than the
-  instance retains. Each also writes an error line naming the record.
+  record was not indexed, or a deleted one not removed: a proof that did not
+  verify, a PDS that stayed unreachable for about 23 minutes, or a stored
+  cursor older than the instance retains. Each also writes an error line
+  naming the record.
 - `compare` (shadow mode only) counts records both transports delivered
   (`matched`) and records only one delivered (`onlyRelay`, `onlyJetstream`),
   with the most recent mismatches listed. `compare.superseded` counts
