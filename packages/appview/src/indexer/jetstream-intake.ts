@@ -24,6 +24,13 @@
 // transport. A hostile or buggy Jetstream can at worst WITHHOLD hints; it
 // cannot make us index a record its author did not sign.
 //
+// A delete event is a hint too: that `at://did/collection/rkey` is gone. We
+// fetch the same proof and drop the indexed row only when the author's
+// signed commit shows NOTHING at that path. `sync.getRecord` answers a
+// missing record with exactly that: the commit and the MST path to where
+// the key would sit. So a forged delete hint cannot evict a record its
+// author still holds either.
+//
 // Delivery is at-least-once. The persisted cursor never moves past an event
 // that is still being verified or retried, and a reconnect rewinds a few
 // seconds, so a crash or a flaky PDS replays rather than drops. Indexing is
@@ -32,7 +39,7 @@
 import { IdResolver } from "@atproto/identity";
 import { RepoVerificationError, cborToLexRecord, readCar, verifyProofs } from "@atproto/repo";
 import { logWarn, makeRuntime, metrics, record, type O11yRuntime } from "@cocore/o11y";
-import type { Firehose as CocoreFirehose, IndexedRecord } from "@cocore/sdk";
+import type { Firehose as CocoreFirehose, IndexedRecord, RecordDeletion } from "@cocore/sdk";
 import { Effect, Fiber, Metric } from "effect";
 
 import { ALL_COLLECTIONS, RECONNECT_SCHEDULE, superviseRelay } from "./relay-firehose.ts";
@@ -182,10 +189,14 @@ export class CursorTracker {
 
 // -------------------------------------------------------- verification ----
 
-export interface RecordHint {
+/** Where a record lives: all a delete hint names. */
+export interface RecordPath {
   did: string;
   collection: string;
   rkey: string;
+}
+
+export interface RecordHint extends RecordPath {
   cid: string;
 }
 
@@ -195,9 +206,11 @@ export interface IntakeDeps {
     did: string,
     forceRefresh?: boolean,
   ) => Promise<{ pds: string; signingKey: string }>;
-  /** Proof CAR for one record, or null when the PDS says it has no such
-   *  record. Throws on anything that may succeed later (network, 429, 5xx). */
-  fetchRecordProof: (pds: string, hint: RecordHint) => Promise<Uint8Array | null>;
+  /** Proof CAR for one record path, or null when the PDS will not serve one
+   *  (no such repo, taken down, deactivated). A reference PDS answers a path
+   *  that holds no record with a proof of that, not with null. Throws on
+   *  anything that may succeed later (network, 429, 5xx). */
+  fetchRecordProof: (pds: string, path: RecordPath) => Promise<Uint8Array | null>;
 }
 
 export type VerifyOutcome =
@@ -267,6 +280,63 @@ export async function fetchVerifiedRecord(
   };
 }
 
+export type DeletionOutcome =
+  /** The author's signed commit holds nothing at this path. */
+  | { kind: "deleted" }
+  /** The repo holds a record at this path (again): it was re-created since
+   *  the hint, or the hint was false. The row stays. */
+  | { kind: "superseded" }
+  /** The PDS served no proof, so nothing says the record is gone. The row
+   *  stays. */
+  | { kind: "unproven" }
+  /** The PDS returned a proof that does not verify against the author's
+   *  signing key, even after re-resolving the DID document. */
+  | { kind: "rejected"; reason: string };
+
+/** Fetch and verify that one hinted path is empty in its author's repo.
+ *  Throws only for transient failures; the caller retries those. */
+export async function fetchVerifiedDeletion(
+  deps: IntakeDeps,
+  path: RecordPath,
+): Promise<DeletionOutcome> {
+  const attempt = async (forceRefresh: boolean): Promise<DeletionOutcome | "bad-proof"> => {
+    const { pds, signingKey } = await deps.resolveIdentity(path.did, forceRefresh);
+    const proof = await deps.fetchRecordProof(pds, path);
+    if (proof === null) return { kind: "unproven" };
+
+    try {
+      // Verifies every block's bytes against its CID.
+      await readCar(proof);
+    } catch {
+      return "bad-proof";
+    }
+    try {
+      // A null CID claims absence: the commit is signed by the author and
+      // its MST has no entry for this key.
+      const { verified } = await verifyProofs(
+        proof,
+        [{ collection: path.collection, rkey: path.rkey, cid: null }],
+        path.did,
+        signingKey,
+      );
+      return verified.length === 1 ? { kind: "deleted" } : { kind: "superseded" };
+    } catch (err) {
+      if (err instanceof RepoVerificationError) return "bad-proof";
+      throw err;
+    }
+  };
+
+  const first = await attempt(false);
+  if (first !== "bad-proof") return first;
+  // The signing key may have rotated, or the repo moved PDS. Re-resolve once.
+  const second = await attempt(true);
+  if (second !== "bad-proof") return second;
+  return {
+    kind: "rejected",
+    reason: "proof does not verify against the signing key in the DID document",
+  };
+}
+
 /** A PDS endpoint comes out of a DID document, which anyone can write. Only
  *  fetch from public https origins so a crafted document cannot point the
  *  AppView at loopback, link-local or in-cluster addresses. */
@@ -293,15 +363,15 @@ function defaultIntakeDeps(): IntakeDeps {
       const data = await idResolver.did.resolveAtprotoData(did, forceRefresh);
       return { pds: data.pds, signingKey: data.signingKey };
     },
-    fetchRecordProof: async (pds, hint) => {
+    fetchRecordProof: async (pds, path) => {
       if (!isPublicHttpsOrigin(pds)) {
-        console.error(`jetstream-intake: not fetching ${hint.did} from non-public PDS "${pds}"`);
+        console.error(`jetstream-intake: not fetching ${path.did} from non-public PDS "${pds}"`);
         return null;
       }
       const url = new URL("/xrpc/com.atproto.sync.getRecord", pds);
-      url.searchParams.set("did", hint.did);
-      url.searchParams.set("collection", hint.collection);
-      url.searchParams.set("rkey", hint.rkey);
+      url.searchParams.set("did", path.did);
+      url.searchParams.set("collection", path.collection);
+      url.searchParams.set("rkey", path.rkey);
       const res = await fetch(url, {
         headers: { accept: "application/vnd.ipld.car" },
         signal: AbortSignal.timeout(PROOF_TIMEOUT_MS),
@@ -351,9 +421,10 @@ export interface JetstreamIntakeOpts {
   /** Jetstream subscribe URLs, tried in rotation. Defaults to Bluesky's
    *  public instances. */
   services?: readonly string[];
-  /** Cocore Firehose to fan verified records into. Omit to run in shadow
-   *  mode: records are fetched and verified, reported through `onRecord`,
-   *  and never dispatched. */
+  /** Cocore Firehose to fan verified records and verified deletions into.
+   *  Omit to run in shadow mode: records are fetched and verified, reported
+   *  through `onRecord`, and never dispatched; deletions are verified and
+   *  counted, and nothing is removed. */
   out?: CocoreFirehose;
   /** Called for every verified record, before dispatch. */
   onRecord?: (rec: IndexedRecord, eventTimeMs: number) => void;
@@ -382,16 +453,34 @@ export interface JetstreamIntakeStats {
   retried: number;
   dropped: number;
   gaps: number;
+  /** Delete hints whose record the author's repo provably no longer holds. */
+  deleted: number;
+  /** Delete hints that removed nothing: the PDS served no proof that the
+   *  record is gone. */
+  unproven: number;
   pending: number;
   cursorUs: number | null;
 }
 
 interface Job {
-  hint: RecordHint;
+  /** A create or update carries the CID to verify; a delete carries none. */
+  hint: RecordHint | RecordPath;
   key: string;
   timeUs: number;
   attempt: number;
 }
+
+function isRecordHint(hint: RecordHint | RecordPath): hint is RecordHint {
+  return "cid" in hint;
+}
+
+function uriOf(path: RecordPath): string {
+  return `at://${path.did}/${path.collection}/${path.rkey}`;
+}
+
+/** What a delete hint is keyed by where a record hint has its CID. It is
+ *  not a CID, so the two kinds of key cannot collide. */
+const DELETE_KEY = "deleted";
 
 export class JetstreamIntake {
   private services: readonly string[];
@@ -424,6 +513,8 @@ export class JetstreamIntake {
     retried: 0,
     dropped: 0,
     gaps: 0,
+    deleted: 0,
+    unproven: 0,
   };
 
   constructor(opts: JetstreamIntakeOpts = {}) {
@@ -571,28 +662,36 @@ export class JetstreamIntake {
     if (++this.eventCount % LIVENESS_SAMPLE_EVERY === 0) {
       record(runtime, Metric.increment(metrics.relayEvents));
     }
-    if (
-      evt.kind !== "commit" ||
-      evt.cid === undefined ||
-      (evt.operation !== "create" && evt.operation !== "update") ||
-      !this.wanted.has(evt.collection)
-    ) {
-      // #identity / #account noise, deletes (not indexed on the relay path
-      // either), and anything outside the cocore collections.
+    if (evt.kind !== "commit" || !this.wanted.has(evt.collection)) {
+      // #identity / #account noise, and anything outside the cocore
+      // collections.
       this.tracker.observe(evt.timeUs);
       return;
     }
-    const hint: RecordHint = {
-      did: evt.did,
-      collection: evt.collection,
-      rkey: evt.rkey,
-      cid: evt.cid,
-    };
-    const key = `at://${hint.did}/${hint.collection}/${hint.rkey}@${hint.cid}`;
+    const path: RecordPath = { did: evt.did, collection: evt.collection, rkey: evt.rkey };
+    const uri = uriOf(path);
+    let hint: RecordHint | RecordPath;
+    let key: string;
+    if (evt.operation === "delete") {
+      hint = path;
+      key = `${uri}@${DELETE_KEY}`;
+    } else if ((evt.operation === "create" || evt.operation === "update") && evt.cid) {
+      hint = { ...path, cid: evt.cid };
+      key = `${uri}@${evt.cid}`;
+    } else {
+      this.tracker.observe(evt.timeUs);
+      return;
+    }
     if (this.active.has(key) || this.recent.has(key)) {
       this.tracker.observe(evt.timeUs);
       return;
     }
+    // `recent` exists so a reconnect's replay is not fetched twice. It must
+    // not outlive a change of state at the same URI: after a delete, the
+    // same bytes written again carry the same CID and have to be indexed
+    // again; after a write, a second delete has to be acted on again.
+    if (isRecordHint(hint)) this.recent.delete(`${uri}@${DELETE_KEY}`);
+    else this.forgetRecent(uri);
     this.counts.hints += 1;
     this.active.add(key);
     this.tracker.begin(evt.timeUs);
@@ -600,11 +699,24 @@ export class JetstreamIntake {
     this.queue = this.queue.then(() => this.process(job));
   }
 
+  /** Forget every settled hint for one URI. */
+  private forgetRecent(uri: string): void {
+    const prefix = `${uri}@`;
+    for (const key of this.recent) {
+      if (key.startsWith(prefix)) this.recent.delete(key);
+    }
+  }
+
   private async process(job: Job): Promise<void> {
     if (this.stopped) return;
+    const hint = job.hint;
+    if (!isRecordHint(hint)) {
+      await this.processDeletion(job, hint);
+      return;
+    }
     let outcome: VerifyOutcome;
     try {
-      outcome = await fetchVerifiedRecord(this.deps, job.hint);
+      outcome = await fetchVerifiedRecord(this.deps, hint);
     } catch (err) {
       this.retryOrDrop(job, err);
       return;
@@ -624,6 +736,40 @@ export class JetstreamIntake {
       this.counts.rejected += 1;
       console.error(`jetstream-intake: rejected ${job.key}: ${outcome.reason}`);
       this.reportSkipped(job, "rejected");
+    }
+    record(runtime, Metric.increment(metrics.intakeRecords(outcome.kind)));
+    this.settle(job);
+  }
+
+  /** A delete hint: remove the indexed row only on proof that the author's
+   *  repo holds nothing at that path. Every other outcome leaves the row. */
+  private async processDeletion(job: Job, path: RecordPath): Promise<void> {
+    let outcome: DeletionOutcome;
+    try {
+      outcome = await fetchVerifiedDeletion(this.deps, path);
+    } catch (err) {
+      this.retryOrDrop(job, err);
+      return;
+    }
+    if (outcome.kind === "deleted") {
+      this.counts.deleted += 1;
+      const deletion: RecordDeletion = {
+        uri: uriOf(path),
+        collection: path.collection,
+        repo: path.did,
+        rkey: path.rkey,
+      };
+      if (this.opts.out) await this.opts.out.dispatchDelete(deletion);
+    } else if (outcome.kind === "superseded") {
+      this.counts.superseded += 1;
+    } else if (outcome.kind === "unproven") {
+      this.counts.unproven += 1;
+      console.error(
+        `jetstream-intake: delete hint for ${uriOf(path)} left alone: its PDS served no proof that the record is gone`,
+      );
+    } else {
+      this.counts.rejected += 1;
+      console.error(`jetstream-intake: rejected ${job.key}: ${outcome.reason}`);
     }
     record(runtime, Metric.increment(metrics.intakeRecords(outcome.kind)));
     this.settle(job);
@@ -652,13 +798,12 @@ export class JetstreamIntake {
   }
 
   private reportSkipped(job: Job, reason: "superseded" | "rejected" | "dropped"): void {
-    const { did, collection, rkey, cid } = job.hint;
+    // `onSkipped` reports records that were hinted and not indexed. A delete
+    // hint never had a record to index.
+    if (!isRecordHint(job.hint)) return;
+    const { cid } = job.hint;
     try {
-      this.opts.onSkipped?.(
-        { uri: `at://${did}/${collection}/${rkey}`, cid },
-        reason,
-        Math.floor(job.timeUs / 1000),
-      );
+      this.opts.onSkipped?.({ uri: uriOf(job.hint), cid }, reason, Math.floor(job.timeUs / 1000));
     } catch (e) {
       console.error(`jetstream-intake: onSkipped failed: ${(e as Error).message}`);
     }

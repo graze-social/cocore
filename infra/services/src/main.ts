@@ -838,7 +838,8 @@ async function main() {
   const appview = buildAppviewSplit(store, {
     accountStore,
     appviewDid: APPVIEW_DID,
-    // The bridge runs in this same process; mirror PDS writes to it.
+    // The bridge runs in this same process; `/api/agent/status` reads the
+    // ledger through it. PDS writes update `store` directly.
     bridgeUrl: BRIDGE_URL,
     internalSecret: Option.isSome(INTERNAL_SECRET)
       ? Redacted.value(INTERNAL_SECRET.value)

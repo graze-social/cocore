@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Firehose } from "@cocore/sdk";
 import { Store } from "../store.ts";
 import { Indexer } from "./index.ts";
 
@@ -160,4 +161,88 @@ test("H4: ingest drops a record whose body.provider disagrees with its repo", ()
   });
   assert.equal(ok, false);
   assert.equal(store.get(uri), null);
+});
+
+// ---- deletions ------------------------------------------------------------
+
+function indexedReceipt(idx: Indexer, repo: string, rkey: string): string {
+  const uri = `at://${repo}/dev.cocore.compute.receipt/${rkey}`;
+  idx.ingest({
+    uri,
+    cid: `bafy${rkey}`,
+    collection: "dev.cocore.compute.receipt",
+    repo,
+    rkey,
+    record: receiptBody(),
+  });
+  return uri;
+}
+
+test("remove drops the row of a deleted record, and only that row", () => {
+  const store = newStore();
+  const idx = new Indexer(store);
+  const gone = indexedReceipt(idx, "did:plc:p", "1");
+  const kept = indexedReceipt(idx, "did:plc:p", "2");
+
+  const removed = idx.remove({
+    uri: gone,
+    collection: "dev.cocore.compute.receipt",
+    repo: "did:plc:p",
+    rkey: "1",
+  });
+
+  assert.equal(removed, true);
+  assert.equal(store.get(gone), null);
+  assert.ok(store.get(kept));
+});
+
+test("remove is a no-op for a record that was never indexed", () => {
+  const idx = new Indexer(newStore());
+  const removed = idx.remove({
+    uri: "at://did:plc:p/dev.cocore.compute.receipt/none",
+    collection: "dev.cocore.compute.receipt",
+    repo: "did:plc:p",
+    rkey: "none",
+  });
+  assert.equal(removed, false);
+});
+
+test("remove ignores a deletion whose uri is not the one its repo and key spell", () => {
+  const store = newStore();
+  const idx = new Indexer(store);
+  const victim = indexedReceipt(idx, "did:plc:victim", "1");
+
+  // An event for the attacker's repo that names the victim's row.
+  const removed = idx.remove({
+    uri: victim,
+    collection: "dev.cocore.compute.receipt",
+    repo: "did:plc:attacker",
+    rkey: "1",
+  });
+
+  assert.equal(removed, false);
+  assert.ok(store.get(victim));
+});
+
+test("a deletion dispatched on the firehose removes the row from a subscribed indexer", async () => {
+  const store = newStore();
+  const idx = new Indexer(store);
+  const firehose = new Firehose();
+  const unsubscribe = idx.subscribe(firehose);
+  const uri = indexedReceipt(idx, "did:plc:p", "1");
+  const deletion = {
+    uri,
+    collection: "dev.cocore.compute.receipt",
+    repo: "did:plc:p",
+    rkey: "1",
+  };
+
+  await firehose.dispatchDelete(deletion);
+  assert.equal(store.get(uri), null);
+
+  // Unsubscribing stops deletions as well as records.
+  indexedReceipt(idx, "did:plc:p", "1");
+  unsubscribe();
+  await firehose.dispatchDelete(deletion);
+  assert.ok(store.get(uri));
 });

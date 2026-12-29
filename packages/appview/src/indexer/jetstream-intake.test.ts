@@ -7,19 +7,26 @@
 // `sync.getRecord` proof CARs, so they exercise the same cryptography as
 // production rather than a mock of it.
 //
+// A delete event is a hint too, and gets the same treatment in reverse
+// (`fetchVerifiedDeletion`): the indexed row goes only when the author's
+// signed repo proves nothing is at that path any more.
+//
 // The other half is delivery: the persisted cursor must never move past a
 // hint that is still unverified, so a crash or a flaky PDS replays instead
 // of dropping. Those tests drive the intake through a fake socket.
 
 import { Secp256k1Keypair } from "@atproto/crypto";
 import { MemoryBlockstore, Repo, WriteOpAction, getRecords } from "@atproto/repo";
-import { Firehose, type IndexedRecord } from "@cocore/sdk";
-import { describe, expect, it } from "vitest";
+import { Firehose, type IndexedRecord, type RecordDeletion } from "@cocore/sdk";
+import { describe, expect, it, vi } from "vitest";
 
+import { Store } from "../store.ts";
+import { Indexer } from "./index.ts";
 import {
   CursorTracker,
   JetstreamIntake,
   buildSubscribeUrl,
+  fetchVerifiedDeletion,
   fetchVerifiedRecord,
   isPublicHttpsOrigin,
   parseJetstreamEvent,
@@ -76,7 +83,19 @@ async function makeRepo(did = DID) {
       keypair,
     );
   };
-  return { keypair, body, cidOf, proof, update, signingKey: keypair.did() };
+  const remove = async (rkey: string) => {
+    repo = await repo.applyWrites(
+      { action: WriteOpAction.Delete, collection: RECEIPT, rkey },
+      keypair,
+    );
+  };
+  const create = async (rkey: string, record: Record<string, unknown>) => {
+    repo = await repo.applyWrites(
+      { action: WriteOpAction.Create, collection: RECEIPT, rkey, record },
+      keypair,
+    );
+  };
+  return { keypair, body, cidOf, proof, update, remove, create, signingKey: keypair.did() };
 }
 
 function depsFor(
@@ -248,6 +267,83 @@ describe("fetchVerifiedRecord", () => {
   });
 });
 
+describe("fetchVerifiedDeletion", () => {
+  const PATH = { did: DID, collection: RECEIPT, rkey: "r1" };
+
+  it("confirms a deletion when the author's signed repo holds nothing at that path", async () => {
+    const repo = await makeRepo();
+    await repo.remove("r1");
+    // What a PDS answers for a missing record: the commit and the MST path to
+    // where the key would sit, with no record block.
+    const deps = depsFor(repo.signingKey, () => repo.proof("r1"));
+
+    expect(await fetchVerifiedDeletion(deps, PATH)).toEqual({ kind: "deleted" });
+    expect(deps.resolves).toEqual([false]);
+  });
+
+  it("does not confirm a deletion the repo contradicts: a forged delete hint evicts nothing", async () => {
+    const repo = await makeRepo();
+    const deps = depsFor(repo.signingKey, () => repo.proof("r1"));
+
+    expect(await fetchVerifiedDeletion(deps, PATH)).toEqual({ kind: "superseded" });
+  });
+
+  it("does not confirm a deletion once the record has been created again", async () => {
+    const repo = await makeRepo();
+    await repo.remove("r1");
+    await repo.create("r1", { ...repo.body, model: "second" });
+    const deps = depsFor(repo.signingKey, () => repo.proof("r1"));
+
+    expect(await fetchVerifiedDeletion(deps, PATH)).toEqual({ kind: "superseded" });
+  });
+
+  it("leaves a deletion unproven when the PDS serves no proof", async () => {
+    const repo = await makeRepo();
+    const deps = depsFor(repo.signingKey, async () => null);
+
+    expect(await fetchVerifiedDeletion(deps, PATH)).toEqual({ kind: "unproven" });
+  });
+
+  it("rejects a proof of absence signed by a key that is not in the author's DID document", async () => {
+    const repo = await makeRepo();
+    await repo.remove("r1");
+    const stranger = await Secp256k1Keypair.create();
+    const deps = depsFor(stranger.did(), () => repo.proof("r1"));
+
+    const outcome = await fetchVerifiedDeletion(deps, PATH);
+
+    expect(outcome.kind).toBe("rejected");
+    // It re-resolved the DID document once before giving up.
+    expect(deps.resolves).toEqual([false, true]);
+  });
+
+  it("rejects a validly signed proof of absence from someone else's repo", async () => {
+    // Another repo that really has nothing at this path proves nothing about
+    // the repo the hint names.
+    const other = await makeRepo("did:plc:attacker000000000000000000");
+    await other.remove("r1");
+    const deps = depsFor(other.signingKey, () => other.proof("r1"));
+
+    expect((await fetchVerifiedDeletion(deps, PATH)).kind).toBe("rejected");
+  });
+
+  it("rejects bytes that are not a CAR at all", async () => {
+    const repo = await makeRepo();
+    const deps = depsFor(repo.signingKey, async () => new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7]));
+
+    expect((await fetchVerifiedDeletion(deps, PATH)).kind).toBe("rejected");
+  });
+
+  it("throws on a transient failure so the caller can retry", async () => {
+    const repo = await makeRepo();
+    const deps = depsFor(repo.signingKey, async () => {
+      throw new Error("getRecord 503 from pds.example.com");
+    });
+
+    await expect(fetchVerifiedDeletion(deps, PATH)).rejects.toThrow("503");
+  });
+});
+
 describe("parseJetstreamEvent", () => {
   it("parses a commit event", () => {
     const evt = parseJetstreamEvent(
@@ -375,8 +471,8 @@ function commitFrame(hint: RecordHint, timeUs: number, operation = "create"): st
       operation,
       collection: hint.collection,
       rkey: hint.rkey,
-      cid: hint.cid,
-      record: {},
+      // Jetstream sends a delete with neither a CID nor a record.
+      ...(operation === "delete" ? {} : { cid: hint.cid, record: {} }),
     },
   });
 }
@@ -398,6 +494,10 @@ async function harness(opts: { shadow?: boolean; retryDelaysMs?: number[] } = {}
   out.on(null, async (rec) => {
     dispatched.push(rec);
   });
+  const deleted: RecordDeletion[] = [];
+  out.onDelete(null, async (del) => {
+    deleted.push(del);
+  });
   const reported: IndexedRecord[] = [];
   const skipped: string[] = [];
   const cursors: number[] = [];
@@ -417,7 +517,20 @@ async function harness(opts: { shadow?: boolean; retryDelaysMs?: number[] } = {}
   intake.start();
   await waitFor(() => sockets.conns.length === 1);
   const push = (frame: string) => sockets.conns.at(-1)!.handlers.onMessage(frame);
-  return { repo, hint, deps, sockets, dispatched, reported, skipped, cursors, intake, push };
+  return {
+    repo,
+    hint,
+    deps,
+    sockets,
+    out,
+    dispatched,
+    deleted,
+    reported,
+    skipped,
+    cursors,
+    intake,
+    push,
+  };
 }
 
 describe("JetstreamIntake", () => {
@@ -455,15 +568,16 @@ describe("JetstreamIntake", () => {
     await h.intake.stop();
   });
 
-  it("does not fetch for deletes, other collections, or identity noise, but still advances the cursor", async () => {
+  it("does not fetch for other collections or identity noise, but still advances the cursor", async () => {
     const h = await harness();
-    h.push(commitFrame(h.hint, T0 + 10, "delete"));
-    h.push(commitFrame({ ...h.hint, collection: "app.bsky.feed.post" }, T0 + 20));
+    h.push(commitFrame({ ...h.hint, collection: "app.bsky.feed.post" }, T0 + 10));
+    h.push(commitFrame({ ...h.hint, collection: "app.bsky.feed.post" }, T0 + 20, "delete"));
     h.push(JSON.stringify({ did: DID, time_us: T0 + 30, kind: "identity" }));
     await h.intake.idle();
 
     expect(h.deps.fetches).toBe(0);
     expect(h.dispatched).toHaveLength(0);
+    expect(h.deleted).toHaveLength(0);
     await h.intake.stop();
     expect(h.cursors.at(-1)).toBe(T0 + 30);
   });
@@ -528,6 +642,151 @@ describe("JetstreamIntake", () => {
 
     expect(h.deps.fetches).toBe(1);
     expect(h.dispatched).toHaveLength(1);
+    await h.intake.stop();
+  });
+
+  // ------------------------------------------------------------ deletes ---
+
+  const URI = `at://${DID}/${RECEIPT}/r1`;
+  const DELETION = { uri: URI, collection: RECEIPT, repo: DID, rkey: "r1" };
+
+  it("removes the indexed row on a delete hint once the author's repo proves the record is gone", async () => {
+    const h = await harness();
+    // A real index on the same firehose, already holding the record.
+    const store = new Store(":memory:");
+    new Indexer(store).subscribe(h.out);
+    store.upsert({ ...DELETION, cid: h.hint.cid, body: {} });
+
+    await h.repo.remove("r1");
+    h.push(commitFrame(h.hint, T0 + 100, "delete"));
+    await h.intake.idle();
+
+    expect(h.deps.fetches).toBe(1);
+    expect(h.deleted).toEqual([DELETION]);
+    expect(store.get(URI)).toBeNull();
+    await h.intake.stop();
+    expect(h.cursors.at(-1)).toBe(T0 + 100);
+    expect(h.intake.getStats()).toMatchObject({ hints: 1, deleted: 1, pending: 0 });
+  });
+
+  it("removes nothing on a delete hint the author's repo contradicts", async () => {
+    // Jetstream is not authenticated: a delete event is a claim. The record
+    // is still in the signed repo, so the claim is false and the row stays.
+    const h = await harness();
+    h.push(commitFrame(h.hint, T0 + 100, "delete"));
+    await h.intake.idle();
+
+    expect(h.deps.fetches).toBe(1);
+    expect(h.deleted).toHaveLength(0);
+    expect(h.intake.getStats()).toMatchObject({ deleted: 0, superseded: 1, pending: 0 });
+    await h.intake.stop();
+  });
+
+  it("removes nothing, and says so, when the PDS serves no proof that the record is gone", async () => {
+    const h = await harness();
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      h.deps.fetchRecordProof = async () => null;
+      h.push(commitFrame(h.hint, T0 + 100, "delete"));
+      await h.intake.idle();
+
+      expect(h.deleted).toHaveLength(0);
+      expect(h.intake.getStats()).toMatchObject({ deleted: 0, unproven: 1, pending: 0 });
+      expect(logged.mock.calls.flat().join(" ")).toContain(`delete hint for ${URI} left alone`);
+    } finally {
+      logged.mockRestore();
+    }
+    await h.intake.stop();
+  });
+
+  it("in shadow mode verifies a delete and removes nothing", async () => {
+    const h = await harness({ shadow: true });
+    await h.repo.remove("r1");
+    h.push(commitFrame(h.hint, T0 + 100, "delete"));
+    await h.intake.idle();
+
+    expect(h.intake.getStats()).toMatchObject({ deleted: 1 });
+    expect(h.deleted).toHaveLength(0);
+    // A delete is not a record that failed to index, so it is not reported
+    // to the relay comparison as one.
+    expect(h.skipped).toHaveLength(0);
+    await h.intake.stop();
+  });
+
+  it("indexes a record again when the same bytes are written back after a delete", async () => {
+    // The same record body has the same CID, so the second create's hint is
+    // identical to the first. It must not be mistaken for a reconnect replay
+    // of the first: the row was removed in between.
+    const h = await harness();
+    h.push(commitFrame(h.hint, T0 + 100));
+    await h.intake.idle();
+    expect(h.dispatched).toHaveLength(1);
+
+    await h.repo.remove("r1");
+    h.push(commitFrame(h.hint, T0 + 200, "delete"));
+    await h.intake.idle();
+    expect(h.deleted).toHaveLength(1);
+
+    await h.repo.create("r1", h.repo.body);
+    expect(await h.repo.cidOf("r1")).toBe(h.hint.cid);
+    h.push(commitFrame(h.hint, T0 + 300));
+    await h.intake.idle();
+
+    expect(h.dispatched).toHaveLength(2);
+    await h.intake.stop();
+  });
+
+  it("acts on a second delete of a record that was written back in between", async () => {
+    const h = await harness();
+    await h.repo.remove("r1");
+    h.push(commitFrame(h.hint, T0 + 100, "delete"));
+    await h.intake.idle();
+
+    await h.repo.create("r1", h.repo.body);
+    h.push(commitFrame(h.hint, T0 + 200));
+    await h.intake.idle();
+
+    await h.repo.remove("r1");
+    h.push(commitFrame(h.hint, T0 + 300, "delete"));
+    await h.intake.idle();
+
+    expect(h.deleted).toHaveLength(2);
+    await h.intake.stop();
+  });
+
+  it("fetches a delete hint once even when a reconnect replays it", async () => {
+    const h = await harness();
+    await h.repo.remove("r1");
+    h.push(commitFrame(h.hint, T0 + 100, "delete"));
+    await h.intake.idle();
+    h.push(commitFrame(h.hint, T0 + 100, "delete"));
+    await h.intake.idle();
+
+    expect(h.deps.fetches).toBe(1);
+    expect(h.deleted).toHaveLength(1);
+    await h.intake.stop();
+  });
+
+  it("holds the cursor behind a delete hint whose PDS is failing, then removes the row on retry", async () => {
+    const h = await harness({ retryDelaysMs: [40] });
+    await h.repo.remove("r1");
+    let failing = true;
+    const real = h.deps.fetchRecordProof;
+    h.deps.fetchRecordProof = async (pds, path) => {
+      if (failing) throw new Error("getRecord 503");
+      return real(pds, path);
+    };
+
+    h.push(commitFrame(h.hint, T0 + 100, "delete"));
+    h.push(JSON.stringify({ did: DID, time_us: T0 + 900, kind: "account" }));
+    await h.intake.idle();
+
+    expect(h.deleted).toHaveLength(0);
+    expect(h.intake.getStats()).toMatchObject({ pending: 1, retried: 1, cursorUs: T0 + 99 });
+
+    failing = false;
+    await waitFor(() => h.deleted.length === 1);
+    expect(h.intake.getStats()).toMatchObject({ pending: 0, deleted: 1, cursorUs: T0 + 900 });
     await h.intake.stop();
   });
 
