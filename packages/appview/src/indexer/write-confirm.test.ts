@@ -387,6 +387,7 @@ describe("WriteConfirmer.deleted", () => {
 
     expect(await confirmer.deleted(SELF)).toBe("removed");
     expect(store.get(SELF_URI)).toBeNull();
+    expect(store.unprovenDeleteCount()).toBe(0);
   });
 
   it("keeps the row when the repo still holds the record, whatever the PDS answered", async () => {
@@ -394,6 +395,8 @@ describe("WriteConfirmer.deleted", () => {
 
     expect(await confirmer.deleted(SELF)).toBe("unchanged");
     expect(store.get(SELF_URI)).not.toBeNull();
+    // The repo answered: there is nothing left to ask.
+    expect(store.unprovenDeleteCount()).toBe(0);
   });
 
   it("keeps the row, and counts it, when the PDS serves no proof that the record is gone", async () => {
@@ -407,6 +410,9 @@ describe("WriteConfirmer.deleted", () => {
     expect(await confirmer.deleted(SELF)).toBe("unchanged");
     expect(store.get(SELF_URI)).not.toBeNull();
     await vi.waitFor(async () => expect(await notConfirmed()).toBe(before + 1));
+    // Remembered, so the proof is asked for again when the account's PDS
+    // says it is active (account-status.deletes.test.ts).
+    expect(store.unprovenDeletes(ALICE).map((d) => d.uri)).toEqual([SELF_URI]);
   });
 
   it("keeps the row when the proof of absence is not signed by the author's key", async () => {
@@ -416,6 +422,7 @@ describe("WriteConfirmer.deleted", () => {
 
     expect(await confirmer.deleted(SELF)).toBe("unchanged");
     expect(store.get(SELF_URI)).not.toBeNull();
+    expect(store.unprovenDeletes(ALICE).map((d) => d.uri)).toEqual([SELF_URI]);
   });
 
   it("asks again when the PDS could not be reached, and drops the row once the repo proves it gone", async () => {
@@ -449,6 +456,7 @@ describe("WriteConfirmer.deleted", () => {
 
     expect(await confirmer.deleted(SELF)).toBe("unchanged");
     expect(store.get(SELF_URI)).not.toBeNull();
+    expect(store.unprovenDeletes(ALICE).map((d) => d.uri)).toEqual([SELF_URI]);
   });
 
   it("does not remove a record that was written back while the proof of absence was on the way", async () => {
@@ -484,6 +492,7 @@ describe("WriteConfirmer.deleted", () => {
 
     expect(await confirming).toBe("unchanged");
     expect(store.get(SELF_URI)).toMatchObject({ cid: again });
+    expect(store.unprovenDeleteCount()).toBe(0);
   });
 });
 

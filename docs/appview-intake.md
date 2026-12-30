@@ -42,9 +42,10 @@ intake asks the author's PDS for the same proof and removes the row only when
 the signed commit shows nothing at that path. `com.atproto.sync.getRecord`
 answers a missing record with exactly that proof. So a forged delete event
 cannot remove a record its author still holds. If the PDS serves no proof at
-all (the repo is gone or taken down, or the PDS answers a missing record with
-an error instead of a proof), the row is left in place and the hint is counted
-as `unproven`.
+all (the account is inactive, the repo is gone, or the PDS answers a missing
+record with an error instead of a proof), the row is left in place, the hint
+is counted as `unproven`, and the delete is remembered (see "A delete that
+could not be proven").
 
 Records written or deleted through the AppView's own write routes
 (`/api/pds/*`) do not wait for either transport, and are held to the same
@@ -63,7 +64,42 @@ twice more, one and five seconds later, unless the transport has brought the
 row up to date in the meantime. If there is still no proof, or the proof does
 not verify, the index is left as it was, a warning naming the collection and
 repo is logged, the `cocore.mirror.failed` counter goes up, and the transport
-delivers the change as it would for a write made anywhere else.
+delivers the change as it would for a write made anywhere else. A delete that
+ends that way is remembered, like one the intake could not prove.
+
+### A delete that could not be proven
+
+A delete can end with no answer either way: the PDS served no proof, served
+one that does not verify, or stayed unreachable past the retries. The row
+stays, because nothing is removed without proof. The usual reason is an
+account that has just gone inactive: a PDS serves no record proof for an
+account that is deactivated, suspended, taken down or deleted. Left at that,
+a record deleted just before its account went inactive would be set aside
+with the account's other rows and served again when the account returns (see
+"Accounts").
+
+So the address of such a row is kept in the database, for as long as the
+index holds the row. Whenever the account's PDS next says the account is
+active (on an account event, on the sweep, or on the six-hourly look at
+set-aside accounts), the proof is asked for again for each delete remembered
+for that account, before any of its set-aside rows are served again:
+
+| The proof shows                       | The index                                                                          |
+| ------------------------------------- | ---------------------------------------------------------------------------------- |
+| nothing at that path                  | removes the row; a job or payment authorization is kept for the exchange, as below |
+| a record at that path                 | keeps the row and forgets the delete                                               |
+| no proof, or one that does not verify | keeps the row and asks again on a later look, three times at most                  |
+| the PDS cannot be reached             | changes nothing and restores nothing; the look is retried like any other           |
+
+This also covers an account that never went inactive: a delete whose proof
+its PDS refused during an outage is asked about again by the next sweep,
+where it used to stay in the index for good.
+
+A remembered delete is forgotten when the record is written again, when the
+row is removed on proof by anything else, and when the account's rows are
+removed after the grace period or wiped. A PDS that answers a missing record
+with an error never proves a delete: a record deleted there costs three more
+requests and then stays in the index, as it did before.
 
 ### What the exchange still reads after a delete
 
@@ -115,7 +151,7 @@ answer:
 
 | The PDS says                                | The index                                                                                   |
 | ------------------------------------------- | ------------------------------------------------------------------------------------------- |
-| `active`                                    | serves the account's rows (set-aside rows come back)                                        |
+| `active`                                    | serves the account's rows (set-aside rows come back, minus any now proven deleted)          |
 | `deactivated`, `suspended` or `takendown`   | sets the rows aside: kept, served by no read                                                |
 | `deleted`, or it has no such repo           | sets the rows aside at once, and deletes them once the PDS has said so for the grace period |
 | anything else, or the PDS cannot be reached | changes nothing (retried for about 23 minutes)                                              |
@@ -124,7 +160,8 @@ The middle three can be undone at the PDS, and moving an account between
 PDSes passes through `deactivated`. Nothing in the AppView can re-read a
 whole repo, so those rows are set aside rather than deleted and come back
 when the PDS says `active`. Records that arrive for a set-aside account are
-set aside too.
+set aside too. A record the account deleted just before it went inactive
+does not come back with the rest: see "A delete that could not be proven".
 
 No answer deletes anything by itself. A PDS that was restored from an old
 backup, or that answers for the wrong instance, says it has no such repo
@@ -210,8 +247,8 @@ curl -s https://appview.cocore.dev/xrpc/dev.cocore.admin.pipelineState | jq .int
   index (or, in shadow mode, that would have).
 - `jetstream.unproven` counts delete hints that removed nothing because the
   PDS served no proof that the record is gone. Each writes an error line
-  naming the record. A steady count from one PDS means records deleted there
-  stay in the index.
+  naming the record, and is remembered to be asked about again. A steady
+  count from one PDS means records deleted there stay in the index.
 - `jetstream.rejected`, `jetstream.dropped` and `jetstream.gaps` each mean a
   record was not indexed, or a deleted one not removed: a proof that did not
   verify, a PDS that stayed unreachable for about 23 minutes, or a stored
@@ -231,6 +268,12 @@ curl -s https://appview.cocore.dev/xrpc/dev.cocore.admin.pipelineState | jq .int
   period. `accounts.dropped` counts checks given up on because the PDS
   stayed unreachable, with the account's rows left as they were. Each also
   writes a line naming the account.
+- `accounts.unprovenDeletes` is how many deletes that could not be proven
+  are remembered right now. `accounts.deletesProven` counts the ones whose
+  proof was served on a later look, each with a line naming the record that
+  was removed. `accounts.deletesGivenUp` counts the ones still unproven after
+  three more asks; each also writes a line, and a steady count is a PDS that
+  cannot prove a record gone.
 - `accounts.ownAccountAlarms` should be zero. Anything else means a PDS
   said one of the service's own accounts is inactive or deleted. Nothing
   was changed; look at that account.

@@ -108,6 +108,25 @@ export class Indexer {
     return this.store.delete(del.uri);
   }
 
+  /** The index heard that a record was deleted and could not prove it: its
+   *  author's PDS served no proof that the path is empty, or one that does
+   *  not verify, or could not be reached. The row stays, as it must without
+   *  proof. The path is remembered, so the proof is asked for again when the
+   *  account's PDS next says the account is active (see account-status.ts):
+   *  otherwise a record deleted just before its account went inactive would
+   *  be served again when the account returns. Held to the same two checks
+   *  as `remove`. */
+  noteUnprovenDelete(del: RecordDeletion): void {
+    if (!isCocoreCollection(del.collection)) return;
+    if (del.uri !== `at://${del.repo}/${del.collection}/${del.rkey}`) {
+      console.error(
+        `indexer: ignored unproven deletion of ${del.uri}: uri does not match its repo and key`,
+      );
+      return;
+    }
+    this.store.noteUnprovenDelete({ did: del.repo, collection: del.collection, rkey: del.rkey });
+  }
+
   /** Subscribe to a Firehose. The handlers are registered for every
    *  cocore collection; non-cocore events on the same firehose are
    *  ignored. Returns the unsubscribe fn. */

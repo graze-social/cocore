@@ -21,7 +21,9 @@
 //
 // Anything else leaves the index as it was: no proof, a proof that does not
 // verify, a PDS that still cannot be reached after a few tries. The wire
-// intake brings the same change later, and is the backstop.
+// intake brings the same change later, and is the backstop. A delete that
+// ends that way is also remembered in the index (`noteUnprovenDelete`), as
+// the intake's are, so its proof is asked for again later.
 //
 // The URI of the row is built here from the DID, collection and record key.
 // No URI a PDS returns is ever used as a key into the index.
@@ -45,6 +47,7 @@ const runtime = makeRuntime({ serviceName: "cocore-appview" });
 interface ConfirmedIndex {
   ingest(ev: FirehoseEvent): boolean;
   remove(del: RecordDeletion): boolean;
+  noteUnprovenDelete(del: RecordDeletion): void;
 }
 
 /** The rows as the confirmer watches them. The `Store` is one. */
@@ -132,23 +135,30 @@ export class WriteConfirmer {
   /** The PDS says `path` holds nothing (it deleted the record, or reports
    *  there is none). Drop the row if the repo proves that. Never rejects. */
   deleted(path: RecordPath): Promise<Confirmation> {
-    return this.inOrder(path, "unpublish", async (watch) => {
-      const outcome = await fetchVerifiedDeletion(this.deps, path);
-      if (outcome.kind === "rejected") return { refused: outcome.reason };
-      if (outcome.kind === "unproven") {
-        return { refused: "the PDS served no proof that the record is gone" };
-      }
-      // Superseded: the repo holds a record at that path. The row stays.
-      if (outcome.kind !== "deleted") return "unchanged";
-      if (watch.changed()) return "unchanged";
-      this.index.remove({
-        uri: uriOf(path),
-        collection: path.collection,
-        repo: path.did,
-        rkey: path.rkey,
-      });
-      return "removed";
-    });
+    const deletion: RecordDeletion = {
+      uri: uriOf(path),
+      collection: path.collection,
+      repo: path.did,
+      rkey: path.rkey,
+    };
+    return this.inOrder(
+      path,
+      "unpublish",
+      async (watch) => {
+        const outcome = await fetchVerifiedDeletion(this.deps, path);
+        if (outcome.kind === "rejected") return { refused: outcome.reason };
+        if (outcome.kind === "unproven") {
+          return { refused: "the PDS served no proof that the record is gone" };
+        }
+        // Superseded: the repo holds a record at that path. The row stays.
+        if (outcome.kind !== "deleted") return "unchanged";
+        if (watch.changed()) return "unchanged";
+        this.index.remove(deletion);
+        return "removed";
+      },
+      // No answer either way. The row stays; the question is kept.
+      () => this.index.noteUnprovenDelete(deletion),
+    );
   }
 
   /** Run one confirmation after any earlier one for the same URI, under a
@@ -163,11 +173,16 @@ export class WriteConfirmer {
    *  intake is the one that delivers every change in order.
    *
    *  `task` throws when the PDS could not be asked; that is tried again a
-   *  couple of times, for as long as nothing else has touched the row. */
+   *  couple of times, for as long as nothing else has touched the row.
+   *
+   *  `unanswered` runs when the confirmation ends with nothing proven either
+   *  way (a refusal, or a PDS that stayed unreachable) and nothing else has
+   *  touched the row meanwhile. */
   private inOrder(
     path: RecordPath,
     op: "publish" | "unpublish",
     task: (watch: RowWatch) => Promise<Confirmation | Refused>,
+    unanswered?: () => void,
   ): Promise<Confirmation> {
     const uri = uriOf(path);
     const run = async (): Promise<Confirmation> => {
@@ -178,6 +193,7 @@ export class WriteConfirmer {
             const result = await task(watch);
             if (typeof result === "string") return result;
             reportNotConfirmed(op, path, result.refused);
+            if (!watch.changed()) unanswered?.();
             return "unchanged";
           } catch (e) {
             // The row moved on without us: nothing here to report or redo.
@@ -185,6 +201,7 @@ export class WriteConfirmer {
             const delay = this.retryDelays[attempt];
             if (delay === undefined) {
               reportNotConfirmed(op, path, e);
+              unanswered?.();
               return "unchanged";
             }
             await sleep(delay);

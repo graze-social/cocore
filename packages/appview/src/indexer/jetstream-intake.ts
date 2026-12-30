@@ -31,6 +31,12 @@
 // the key would sit. So a forged delete hint cannot evict a record its
 // author still holds either.
 //
+// A delete hint that ends with no answer either way (the PDS served no
+// proof, served one that does not verify, or stayed unreachable) leaves the
+// row, and is handed to `onUnprovenDelete` so the question is not lost: a
+// PDS serves no proof for an account that has just gone inactive, and the
+// row would otherwise be served again when the account returns.
+//
 // Delivery is at-least-once. The persisted cursor never moves past an event
 // that is still being verified or retried, and a reconnect rewinds a few
 // seconds, so a crash or a flaky PDS replays rather than drops. Indexing is
@@ -457,6 +463,13 @@ export interface JetstreamIntakeOpts {
     reason: "superseded" | "rejected" | "dropped",
     eventTimeMs: number,
   ) => void;
+  /** Called for every delete hint that ended with no answer either way: the
+   *  author's PDS served no proof, served one that does not verify, or
+   *  stayed unreachable past the retry budget. The row was left in place.
+   *  The callee remembers the path, so the proof is asked for again when the
+   *  account's PDS says it is active (see account-status.ts). It must return
+   *  quickly. Omit in shadow mode. */
+  onUnprovenDelete?: (del: RecordDeletion) => void;
   /** Called with the DID of every account event. Jetstream sends these for
    *  every repo on the network, whatever the collection filter, and like
    *  everything it sends they are unauthenticated: the callee asks the
@@ -486,7 +499,8 @@ export interface JetstreamIntakeStats {
   /** Delete hints whose record the author's repo provably no longer holds. */
   deleted: number;
   /** Delete hints that removed nothing: the PDS served no proof that the
-   *  record is gone. */
+   *  record is gone. Each is passed to `onUnprovenDelete`, as is a delete
+   *  hint counted under `rejected` or `dropped`. */
   unproven: number;
   pending: number;
   cursorUs: number | null;
@@ -804,7 +818,8 @@ export class JetstreamIntake {
   }
 
   /** A delete hint: remove the indexed row only on proof that the author's
-   *  repo holds nothing at that path. Every other outcome leaves the row. */
+   *  repo holds nothing at that path. Every other outcome leaves the row,
+   *  and one that leaves the question open is passed on to be asked again. */
   private async processDeletion(job: Job, path: RecordPath): Promise<void> {
     let outcome: DeletionOutcome;
     try {
@@ -829,12 +844,27 @@ export class JetstreamIntake {
       console.error(
         `jetstream-intake: delete hint for ${uriOf(path)} left alone: its PDS served no proof that the record is gone`,
       );
+      this.noteUnprovenDelete(path);
     } else {
       this.counts.rejected += 1;
       console.error(`jetstream-intake: rejected ${job.key}: ${outcome.reason}`);
+      this.noteUnprovenDelete(path);
     }
     record(runtime, Metric.increment(metrics.intakeRecords(outcome.kind)));
     this.finish(job);
+  }
+
+  private noteUnprovenDelete(path: RecordPath): void {
+    try {
+      this.opts.onUnprovenDelete?.({
+        uri: uriOf(path),
+        collection: path.collection,
+        repo: path.did,
+        rkey: path.rkey,
+      });
+    } catch (e) {
+      console.error(`jetstream-intake: onUnprovenDelete failed: ${(e as Error).message}`);
+    }
   }
 
   /** A hint has its answer. If the same hint arrived again while it was in
@@ -858,6 +888,8 @@ export class JetstreamIntake {
         `jetstream-intake: giving up on ${job.key} after ${job.attempt + 1} attempts: ${message}`,
       );
       this.reportSkipped(job, "dropped");
+      // A delete that was never answered is still a question.
+      if (!isRecordHint(job.hint)) this.noteUnprovenDelete(job.hint);
       // `finish`, not `settle`: if the same hint arrived again while this one
       // was failing, that arrival has had no attempt of its own yet.
       this.finish(job);

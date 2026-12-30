@@ -8,7 +8,7 @@
 // for swapping. M3 ships a Postgres adapter for production deployments.
 
 import Database from "better-sqlite3";
-import type { Database as DB, Statement } from "better-sqlite3";
+import type { Database as DB } from "better-sqlite3";
 
 /** Pull a record body's `createdAt` (RFC3339 string) if present. Provider
  *  and job records carry one; the provider agent stamps a fresh value on
@@ -339,6 +339,29 @@ CREATE TABLE IF NOT EXISTS restored_repos (
   did TEXT PRIMARY KEY,
   restored_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+
+-- Deletes the index heard of and could not prove. A delete reaches the index
+-- as a hint (a Jetstream event, or a PDS's answer to a write route), and the
+-- row is removed only on a signed proof that its path is empty. When the
+-- author's PDS serves no such proof the row stays, and its path is listed
+-- here so the proof is asked for again once the PDS says the account is
+-- active (see indexer/account-status.ts). Without the list a record deleted
+-- just before its account went inactive is set aside with the account's
+-- other rows and served again when the account returns.
+--
+-- A path is listed only while the index holds a row for it, served or set
+-- aside: the entry goes when the row is removed, when the record is written
+-- again, and when the account's rows are removed or wiped. The asked column
+-- counts the times the proof was asked for again and still not served.
+CREATE TABLE IF NOT EXISTS unproven_deletes (
+  uri TEXT PRIMARY KEY,
+  repo TEXT NOT NULL,
+  collection TEXT NOT NULL,
+  rkey TEXT NOT NULL,
+  asked INTEGER NOT NULL DEFAULT 0,
+  noted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS unproven_deletes_repo_idx ON unproven_deletes(repo);
 `;
 
 const RECORD_COLUMNS = "uri, cid, collection, repo, rkey, body, indexed_at";
@@ -358,6 +381,20 @@ interface StoredRow {
   rkey: string;
   body: string;
   indexedAt: string;
+}
+
+/** Where a record sits in its author's repo. */
+interface RepoPath {
+  did: string;
+  collection: string;
+  rkey: string;
+}
+
+/** A delete the index heard of and could not prove: see unproven_deletes. */
+interface UnprovenDelete extends RepoPath {
+  uri: string;
+  /** How many times the proof was asked for again and still not served. */
+  asked: number;
 }
 
 /** `expiresAt` of a record body as epoch ms, or null when there is none to
@@ -387,10 +424,15 @@ export interface RowWatch {
 }
 
 /** The two statements an upsert needs, for one of the two record tables.
- *  `unhold` drops the copy of a deleted record that is kept for the exchange
- *  (settlement_holds): a write that is applied means the record is in its
- *  repo again, in whichever table its account's rows are. */
-function prepareWriter(db: DB, table: "records" | "records_set_aside", unhold: Statement) {
+ *  `backInRepo` runs for every write that is applied: the record is in its
+ *  repo again, in whichever table its account's rows are. It drops the copy
+ *  of a deleted record that is kept for the exchange (settlement_holds), and
+ *  the note of a delete that could not be proven (unproven_deletes). */
+function prepareWriter(
+  db: DB,
+  table: "records" | "records_set_aside",
+  backInRepo: (uri: unknown) => void,
+) {
   const upsert = db.prepare(
     `INSERT INTO ${table} (uri, cid, collection, repo, rkey, body)
        VALUES (@uri, @cid, @collection, @repo, @rkey, @body)
@@ -417,7 +459,7 @@ function prepareWriter(db: DB, table: "records" | "records_set_aside", unhold: S
     const existing = row?.createdAt ?? null;
     if (existing !== null && isStaleVersion(incoming, existing)) return;
     upsert.run(params);
-    unhold.run(params["uri"]);
+    backInRepo(params["uri"]);
   });
   return { upsert, guardedUpsert };
 }
@@ -480,6 +522,12 @@ export class Store {
   private dropExpiredHoldsStmt;
   private dropRepoHoldsStmt;
   private deleteHoldingTxn;
+  private backInRepo: (uri: unknown) => void;
+  private noteUnprovenStmt;
+  private forgetUnprovenStmt;
+  private dropRepoUnprovenStmt;
+  private unprovenForRepoStmt;
+  private unprovenAskedStmt;
   private rowWatches = new Map<string, Set<{ changed: boolean }>>();
 
   constructor(path: string) {
@@ -487,8 +535,31 @@ export class Store {
     this.db.pragma("journal_mode = WAL");
     this.db.exec(SCHEMA);
     this.unholdStmt = this.db.prepare(`DELETE FROM settlement_holds WHERE uri = ?`);
-    this.served = prepareWriter(this.db, "records", this.unholdStmt);
-    this.setAside = prepareWriter(this.db, "records_set_aside", this.unholdStmt);
+    this.forgetUnprovenStmt = this.db.prepare(`DELETE FROM unproven_deletes WHERE uri = ?`);
+    this.backInRepo = (uri) => {
+      this.unholdStmt.run(uri);
+      this.forgetUnprovenStmt.run(uri);
+    };
+    this.served = prepareWriter(this.db, "records", this.backInRepo);
+    this.setAside = prepareWriter(this.db, "records_set_aside", this.backInRepo);
+    // Listed only when the index holds a row at that URI, in either table. A
+    // hint for a path the index has nothing at leaves nothing behind, so the
+    // list cannot outgrow the index. An entry that is there already keeps
+    // its count.
+    this.noteUnprovenStmt = this.db.prepare(
+      `INSERT OR IGNORE INTO unproven_deletes (uri, repo, collection, rkey)
+         SELECT @uri, @did, @collection, @rkey
+          WHERE EXISTS (SELECT 1 FROM records WHERE uri = @uri)
+             OR EXISTS (SELECT 1 FROM records_set_aside WHERE uri = @uri)`,
+    );
+    this.dropRepoUnprovenStmt = this.db.prepare(`DELETE FROM unproven_deletes WHERE repo = ?`);
+    this.unprovenForRepoStmt = this.db.prepare(
+      `SELECT uri, repo AS did, collection, rkey, asked FROM unproven_deletes
+        WHERE repo = ? AND uri > ? ORDER BY uri LIMIT ?`,
+    );
+    this.unprovenAskedStmt = this.db.prepare(
+      `UPDATE unproven_deletes SET asked = asked + 1 WHERE uri = ? RETURNING asked`,
+    );
     this.inactiveStatusStmt = this.db.prepare(
       `SELECT status, since FROM inactive_repos WHERE did = ?`,
     );
@@ -526,7 +597,7 @@ export class Store {
         this.deleteStmt.run(params["uri"]);
         if (incoming === null) {
           this.setAside.upsert.run(params);
-          this.unholdStmt.run(params["uri"]);
+          this.backInRepo(params["uri"]);
         } else this.setAside.guardedUpsert(incoming, params);
       },
     );
@@ -582,6 +653,8 @@ export class Store {
     // aside is treated like a served one: the requester's half of a job in
     // flight is kept for the exchange whichever table it was in.
     this.deleteHoldingTxn = this.db.transaction((uri: string, nowMs: number) => {
+      // The row goes on proof, so nothing about this path is unproven now.
+      this.forgetUnprovenStmt.run(uri);
       const row = (this.getStmt.get(uri) ?? this.getSetAsideStmt.get(uri)) as StoredRow | undefined;
       if (!row) return false;
       if (
@@ -735,6 +808,17 @@ export class Store {
       // A wipe is the account owner asking for everything to go, copies kept
       // for the exchange included.
       this.dropRepoHoldsStmt.run(did);
+      // And what is remembered about deletes that could not be proven: the
+      // DID's own, and any whose row this wipe took out of another repo.
+      this.db
+        .prepare(
+          `DELETE FROM unproven_deletes
+            WHERE repo = ?
+               OR (NOT EXISTS (SELECT 1 FROM records r WHERE r.uri = unproven_deletes.uri)
+                   AND NOT EXISTS
+                     (SELECT 1 FROM records_set_aside s WHERE s.uri = unproven_deletes.uri))`,
+        )
+        .run(did);
       return removed;
     });
     const removed = wipe.immediate();
@@ -867,6 +951,10 @@ export class Store {
     // here. On every call, so a copy made by a delete that landed between
     // two batches does not outlive the last one.
     this.dropRepoHoldsStmt.run(did);
+    // So does what is remembered about deletes that could not be proven:
+    // the rows they are about are going, and if the account ever exists
+    // again its records are indexed like anyone's.
+    this.dropRepoUnprovenStmt.run(did);
     // A proof fetched before now is of a repo this index has just dropped.
     this.markRepoRowsChanged(did);
     for (const table of ["records", "records_set_aside"] as const) {
@@ -879,6 +967,52 @@ export class Store {
       if (r.changes > 0) return r.changes;
     }
     return 0;
+  }
+
+  // ---- deletes that could not be proven ------------------------------------
+  //
+  // See unproven_deletes in the schema. The intake and the write routes add
+  // to the list (through the Indexer); indexer/account-status.ts works it
+  // off, and is the only reader.
+
+  /** The index heard that the record at `path` was deleted, and its author's
+   *  PDS did not prove it. The row stays. The path is remembered if the
+   *  index holds a row for it, so the proof can be asked for again. */
+  noteUnprovenDelete(path: RepoPath): void {
+    const uri = `at://${path.did}/${path.collection}/${path.rkey}`;
+    // Something tried to remove this row. A proof of what the path holds
+    // that was fetched before now may be older than that delete, and must
+    // not be applied over it (see watchRow).
+    this.markRowChanged(uri);
+    this.noteUnprovenStmt.run({ uri, ...path });
+  }
+
+  /** One page of the deletes remembered for an account, in URI order. Pass
+   *  the last URI of the previous page as `after` ("" for the first). */
+  unprovenDeletes(did: string, after = "", limit = 200): UnprovenDelete[] {
+    return this.unprovenForRepoStmt.all(did, after, limit) as UnprovenDelete[];
+  }
+
+  /** The proof for a remembered delete was asked for again and still not
+   *  served. Returns how many times that has happened now, or 0 when the
+   *  path is no longer remembered. */
+  unprovenDeleteAskedAgain(uri: string): number {
+    const row = this.unprovenAskedStmt.get(uri) as { asked: number } | undefined;
+    return row?.asked ?? 0;
+  }
+
+  /** Stop remembering a delete: its repo holds a record at that path, or
+   *  asking again is not going to settle it. */
+  forgetUnprovenDelete(uri: string): void {
+    this.forgetUnprovenStmt.run(uri);
+  }
+
+  /** How many deletes are remembered right now, across all accounts. */
+  unprovenDeleteCount(): number {
+    const row = this.db.prepare(`SELECT COUNT(*) AS n FROM unproven_deletes`).get() as {
+      n: number;
+    };
+    return row.n;
   }
 
   /** Remember that this account's status has to be asked of its PDS. */
@@ -970,9 +1104,10 @@ export class Store {
     if (incoming === null) {
       // No version to compare — plain last-writer-wins, no read needed.
       this.served.upsert.run(params);
-      // The record is in its repo again: the index serves it, and the copy
-      // that was kept for the exchange is not needed.
-      this.unholdStmt.run(rec.uri);
+      // The record is in its repo again: the index serves it, the copy that
+      // was kept for the exchange is not needed, and an earlier delete of it
+      // that could not be proven no longer says anything.
+      this.backInRepo(rec.uri);
       return;
     }
     // Versioned record — guard the write atomically (see prepareWriter).

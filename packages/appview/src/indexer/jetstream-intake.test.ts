@@ -509,10 +509,12 @@ async function harness(opts: { shadow?: boolean; retryDelaysMs?: number[] } = {}
   });
   const reported: IndexedRecord[] = [];
   const skipped: string[] = [];
+  const unproven: RecordDeletion[] = [];
   const cursors: number[] = [];
   const intake = new JetstreamIntake({
     services: ["wss://a.example/subscribe", "wss://b.example/subscribe"],
-    ...(opts.shadow ? {} : { out }),
+    // As the services process wires it: nothing is remembered in shadow mode.
+    ...(opts.shadow ? {} : { out, onUnprovenDelete: (del) => unproven.push(del) }),
     onRecord: (rec) => reported.push(rec),
     onSkipped: (rec, reason) => skipped.push(`${reason} ${rec.uri}`),
     initialCursor: T0,
@@ -536,6 +538,7 @@ async function harness(opts: { shadow?: boolean; retryDelaysMs?: number[] } = {}
     deleted,
     reported,
     skipped,
+    unproven,
     cursors,
     intake,
     push,
@@ -702,6 +705,79 @@ describe("JetstreamIntake", () => {
       expect(h.deleted).toHaveLength(0);
       expect(h.intake.getStats()).toMatchObject({ deleted: 0, unproven: 1, pending: 0 });
       expect(logged.mock.calls.flat().join(" ")).toContain(`delete hint for ${URI} left alone`);
+      // The question is passed on, so it can be asked again later.
+      expect(h.unproven).toEqual([DELETION]);
+    } finally {
+      logged.mockRestore();
+    }
+    await h.intake.stop();
+  });
+
+  it("passes on a delete hint whose proof does not verify, and removes nothing", async () => {
+    const h = await harness();
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await h.repo.remove("r1");
+      const stranger = await Secp256k1Keypair.create();
+      h.deps.resolveIdentity = async () => ({ pds: PDS, signingKey: stranger.did() });
+      h.push(commitFrame(h.hint, T0 + 100, "delete"));
+      await h.intake.idle();
+
+      expect(h.deleted).toHaveLength(0);
+      expect(h.intake.getStats()).toMatchObject({ deleted: 0, rejected: 1, pending: 0 });
+      expect(h.unproven).toEqual([DELETION]);
+    } finally {
+      logged.mockRestore();
+    }
+    await h.intake.stop();
+  });
+
+  it("passes on a delete hint it gave up on because the PDS stayed unreachable", async () => {
+    const h = await harness({ retryDelaysMs: [5, 5] });
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      h.deps.fetchRecordProof = async () => {
+        throw new Error("getRecord 503");
+      };
+      h.push(commitFrame(h.hint, T0 + 100, "delete"));
+      await waitFor(() => h.intake.getStats().dropped === 1);
+
+      expect(h.deleted).toHaveLength(0);
+      expect(h.intake.getStats()).toMatchObject({ retried: 2, dropped: 1, pending: 0 });
+      expect(h.unproven).toEqual([DELETION]);
+    } finally {
+      logged.mockRestore();
+    }
+    await h.intake.stop();
+  });
+
+  it("passes nothing on for a delete it could answer, or for a record it could not index", async () => {
+    const h = await harness({ retryDelaysMs: [] });
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      // Contradicted by the repo: the record is there.
+      await h.repo.create("r4", { ...h.repo.body, model: "other" });
+      h.deps.fetchRecordProof = async () => h.repo.proof("r4");
+      h.push(commitFrame({ ...h.hint, rkey: "r4" }, T0 + 100, "delete"));
+      await h.intake.idle();
+      // A record hint the PDS serves nothing for, and one it cannot be asked
+      // about: neither is a delete.
+      h.deps.fetchRecordProof = async () => null;
+      h.push(commitFrame({ ...h.hint, rkey: "r2" }, T0 + 200));
+      await h.intake.idle();
+      h.deps.fetchRecordProof = async () => {
+        throw new Error("getRecord 503");
+      };
+      h.push(commitFrame({ ...h.hint, rkey: "r3" }, T0 + 300));
+      await waitFor(() => h.intake.getStats().dropped === 1);
+      // Proven gone.
+      await h.repo.remove("r1");
+      h.deps.fetchRecordProof = async () => h.repo.proof("r1");
+      h.push(commitFrame(h.hint, T0 + 400, "delete"));
+      await h.intake.idle();
+
+      expect(h.intake.getStats()).toMatchObject({ superseded: 2, dropped: 1, deleted: 1 });
+      expect(h.unproven).toEqual([]);
     } finally {
       logged.mockRestore();
     }
@@ -719,6 +795,22 @@ describe("JetstreamIntake", () => {
     // A delete is not a record that failed to index, so it is not reported
     // to the relay comparison as one.
     expect(h.skipped).toHaveLength(0);
+    await h.intake.stop();
+  });
+
+  it("in shadow mode remembers nothing about a delete it could not prove", async () => {
+    const h = await harness({ shadow: true });
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      h.deps.fetchRecordProof = async () => null;
+      h.push(commitFrame(h.hint, T0 + 100, "delete"));
+      await h.intake.idle();
+
+      expect(h.intake.getStats()).toMatchObject({ unproven: 1 });
+      expect(h.unproven).toEqual([]);
+    } finally {
+      logged.mockRestore();
+    }
     await h.intake.stop();
   });
 
