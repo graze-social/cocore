@@ -57,6 +57,18 @@
 // whatever a PDS says about them, their rows stay served, and the answer is
 // logged as an alarm instead. Hiding the exchange's settlements because its
 // PDS misanswered during an incident would break settlement for everyone.
+//
+// Deletes that could not be proven are settled here too. A record's row is
+// removed only on a signed proof that its path is empty, and a PDS serves no
+// record proof for an account that is inactive. So a record deleted just
+// before its account went inactive cannot be proven gone when the index
+// hears of the delete: its row stays, is set aside with the account's other
+// rows, and would be served again when they come back. The index remembers
+// such a delete instead (`unproven_deletes` in store.ts). Whenever an
+// account's PDS says `active`, which is when it serves record proofs again,
+// the proof is asked for once more for each delete remembered for that
+// account, before any of its set-aside rows return. The row goes only when
+// the signed commit shows nothing at that path, exactly as on the intake.
 
 import { IdResolver } from "@atproto/identity";
 import { makeRuntime, metrics, record, type O11yRuntime } from "@cocore/o11y";
@@ -64,7 +76,14 @@ import type { Firehose as CocoreFirehose } from "@cocore/sdk";
 import { Metric } from "effect";
 
 import type { Store } from "../store.ts";
-import { isPublicHttpsOrigin } from "./jetstream-intake.ts";
+import {
+  defaultIntakeDeps,
+  fetchVerifiedDeletion,
+  isPublicHttpsOrigin,
+  type DeletionOutcome,
+  type IntakeDeps,
+  type RecordPath,
+} from "./jetstream-intake.ts";
 
 const runtime: O11yRuntime = makeRuntime({ serviceName: "cocore-appview" });
 
@@ -115,6 +134,18 @@ const DEFAULT_SWEEP_GAP_MS = 250;
 /** Store key for when the last sweep finished (unix ms). Kept in the store
  *  so a restart does not start another one. */
 const SWEEP_FINISHED_KEY = "account_sweep_finished_ms";
+/** How many times the proof for a remembered delete is asked for again
+ *  while the account's PDS says the account is active and still serves no
+ *  usable proof. A reference PDS answers the first of them. One that answers
+ *  a missing record with an error never will, and without a limit every
+ *  record deleted there would cost a request on every look at its account,
+ *  for good. After the last one the delete is forgotten and the row stays,
+ *  which is what happened to every such delete before they were remembered. */
+const UNPROVEN_DELETE_ASKS = 3;
+/** A proof is the repo as it was when the PDS answered. If the row was
+ *  written, removed or reported deleted again while the answer was on its
+ *  way, the answer is asked for afresh, this many times at most per look. */
+const FRESH_PROOF_TRIES = 3;
 
 // ------------------------------------------------------------- standing ----
 
@@ -259,6 +290,10 @@ export interface AccountFollowerOpts {
   /** The index to keep in step. */
   store: Store;
   deps?: AccountStatusDeps;
+  /** Where record proofs come from, for the deletes that could not be
+   *  proven when the index heard of them. Defaults to the intake's own:
+   *  the DID document, then the account's PDS. */
+  proofDeps?: IntakeDeps;
   retryDelaysMs?: readonly number[];
   batchRows?: number;
   /** Interval between re-checks of every set-aside account. 0 turns the
@@ -309,8 +344,18 @@ export interface AccountFollowerStats {
    *  retry budget, or on a sweep's one attempt. The account's rows were
    *  left as they were. */
   dropped: number;
+  /** Remembered deletes whose proof was served on a later look: the
+   *  author's repo holds nothing at that path, and the row was removed. */
+  deletesProven: number;
+  /** Remembered deletes given up on: the account's PDS said it was active
+   *  and still served no usable proof, look after look. The row stays. */
+  deletesGivenUp: number;
   /** Checks queued, running or waiting on a retry. */
   pending: number;
+  /** Deletes the index heard of and could not prove, remembered right now
+   *  for all accounts. Each is asked about again when its account's PDS
+   *  says the account is active. */
+  unprovenDeletes: number;
   /** Accounts whose rows are set aside right now. */
   inactiveAccounts: number;
   /** Those of them whose PDS says they are deleted: their rows are removed
@@ -352,6 +397,7 @@ function span(ms: number): string {
 export class AccountFollower {
   private store: Store;
   private deps: AccountStatusDeps;
+  private proofDeps: IntakeDeps;
   private retryDelays: readonly number[];
   private batchRows: number;
   private recheckMs: number;
@@ -389,11 +435,14 @@ export class AccountFollower {
     unclear: 0,
     retried: 0,
     dropped: 0,
+    deletesProven: 0,
+    deletesGivenUp: 0,
   };
 
   constructor(opts: AccountFollowerOpts) {
     this.store = opts.store;
     this.deps = opts.deps ?? defaultAccountStatusDeps();
+    this.proofDeps = opts.proofDeps ?? defaultIntakeDeps();
     this.retryDelays = opts.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS;
     this.batchRows = Math.max(1, opts.batchRows ?? DEFAULT_BATCH_ROWS);
     this.recheckMs = Math.max(0, opts.recheckMs ?? DEFAULT_RECHECK_MS);
@@ -531,6 +580,7 @@ export class AccountFollower {
     return {
       ...this.counts,
       pending: this.checks.size,
+      unprovenDeletes: this.store.unprovenDeleteCount(),
       inactiveAccounts: this.store.inactiveRepos().length,
       deletedAccounts: this.store.inactiveRepos("deleted").length,
       lastRecheckAt: rechecked > 0 ? new Date(rechecked).toISOString() : null,
@@ -644,6 +694,13 @@ export class AccountFollower {
     let standing: AccountStanding;
     try {
       standing = await fetchAccountStanding(this.deps, did);
+      // An active account's PDS serves its record proofs. Ask now for the
+      // ones it would not serve when a delete was heard of, before `apply`
+      // brings any set-aside row back. A PDS that cannot be asked for one
+      // right now is a check that could not be made, like a status that
+      // could not be asked for: nothing is restored on half an answer, and
+      // the check is tried again.
+      if (standing.kind === "active" && !this.stopped) await this.settleDeletes(did);
     } catch (err) {
       if (this.stopped) return;
       if (check.sweep) this.leaveForNextSweep(did, err);
@@ -757,6 +814,75 @@ export class AccountFollower {
     this.log(
       `accounts: ALARM: ${did}, one of this service's own accounts, is ${says} at its PDS. Its rows are still served and nothing was removed. Look at the account at its PDS.`,
     );
+  }
+
+  /** Ask again about every delete remembered for this account. Called when
+   *  its PDS has just said the account is active. Throws when the DID
+   *  document or the PDS cannot be asked right now; what was settled before
+   *  that stays settled, and the caller tries the check again. */
+  private async settleDeletes(did: string): Promise<void> {
+    let after = "";
+    for (;;) {
+      const page = this.store.unprovenDeletes(did, after);
+      if (page.length === 0) return;
+      for (const note of page) {
+        if (this.stopped) return;
+        await this.settleDelete(note);
+        after = note.uri;
+      }
+    }
+  }
+
+  /** One remembered delete. The row is removed on a signed proof that the
+   *  path is empty and on nothing else. */
+  private async settleDelete(note: RecordPath & { uri: string }): Promise<void> {
+    const path: RecordPath = { did: note.did, collection: note.collection, rkey: note.rkey };
+    for (let attempt = 0; attempt < FRESH_PROOF_TRIES; attempt += 1) {
+      // The intake and the write routes act on this row too, each on a
+      // proof of its own. Whatever they did while this one was on its way
+      // is at least as new, so this one is dropped and asked for afresh
+      // (see Store.watchRow).
+      const watch = this.store.watchRow(note.uri);
+      let outcome: DeletionOutcome;
+      try {
+        outcome = await fetchVerifiedDeletion(this.proofDeps, path);
+        if (this.stopped) return;
+        if (watch.changed()) continue;
+      } finally {
+        watch.close();
+      }
+      if (outcome.kind === "deleted") {
+        // Through the same door as any proven delete: the row goes from
+        // whichever table it is in, and a job or payment authorization is
+        // kept for the exchange.
+        this.store.delete(note.uri, this.now());
+        this.counts.deletesProven += 1;
+        this.log(
+          `accounts: ${note.uri} was reported deleted while its PDS served no proof; its repo proves it gone now, and the row is removed`,
+        );
+        return;
+      }
+      if (outcome.kind === "superseded") {
+        // The repo holds a record at that path: the delete was undone, or
+        // never happened. The row stays and there is nothing left to ask.
+        this.store.forgetUnprovenDelete(note.uri);
+        return;
+      }
+      // Active, and still no usable proof: none served, or one that does
+      // not verify. The row stays. Ask on a later look, a few times.
+      const asked = this.store.unprovenDeleteAskedAgain(note.uri);
+      if (asked >= UNPROVEN_DELETE_ASKS) {
+        this.store.forgetUnprovenDelete(note.uri);
+        this.counts.deletesGivenUp += 1;
+        const why = outcome.kind === "rejected" ? outcome.reason : "its PDS serves no proof";
+        this.log(
+          `accounts: giving up on proving ${note.uri} deleted after asking ${asked} more times while its account was active (${why}); the row stays`,
+        );
+      }
+      return;
+    }
+    // The row kept changing under the answers. It stays remembered, and the
+    // next look at the account asks again.
   }
 
   /** Bring an account's set-aside rows back and serve it again. */
