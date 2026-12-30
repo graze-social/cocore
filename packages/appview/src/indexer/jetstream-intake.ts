@@ -90,6 +90,9 @@ export type JetstreamEvent =
       rkey: string;
       cid: string | undefined;
     }
+  /** An account's hosting status changed. What the event claims (`active`,
+   *  `status`) is not kept: the account's PDS is asked instead. */
+  | { kind: "account"; timeUs: number; did: string }
   | { kind: "other"; timeUs: number };
 
 /** Parse one Jetstream text frame. Returns null for anything that is not a
@@ -104,6 +107,9 @@ export function parseJetstreamEvent(raw: string): JetstreamEvent | null {
   if (!parsed || typeof parsed !== "object") return null;
   const evt = parsed as { kind?: unknown; did?: unknown; time_us?: unknown; commit?: unknown };
   if (typeof evt.time_us !== "number" || !Number.isFinite(evt.time_us)) return null;
+  if (evt.kind === "account" && typeof evt.did === "string") {
+    return { kind: "account", timeUs: evt.time_us, did: evt.did };
+  }
   if (evt.kind !== "commit") return { kind: "other", timeUs: evt.time_us };
   const commit = evt.commit as
     | { operation?: unknown; collection?: unknown; rkey?: unknown; cid?: unknown }
@@ -451,6 +457,13 @@ export interface JetstreamIntakeOpts {
     reason: "superseded" | "rejected" | "dropped",
     eventTimeMs: number,
   ) => void;
+  /** Called with the DID of every account event. Jetstream sends these for
+   *  every repo on the network, whatever the collection filter, and like
+   *  everything it sends they are unauthenticated: the callee asks the
+   *  account's PDS (see account-status.ts). It must return quickly and
+   *  remember the DID itself; the cursor moves on as soon as it returns.
+   *  Omit in shadow mode. */
+  onAccount?: (did: string) => void;
   /** Stored cursor (unix microseconds). Absent → start `lookbackMs` ago. */
   initialCursor?: number;
   lookbackMs?: number;
@@ -683,6 +696,7 @@ export class JetstreamIntake {
   }
 
   private handleEvent(evt: JetstreamEvent): void {
+    if (evt.kind === "account") this.noteAccount(evt.did);
     this.lastEventAt = Date.now();
     if (++this.eventCount % LIVENESS_SAMPLE_EVERY === 0) {
       record(runtime, Metric.increment(metrics.relayEvents));
@@ -901,6 +915,14 @@ export class JetstreamIntake {
       this.lastPersisted = cursor;
     } catch (e) {
       console.error(`jetstream-intake: setCursor failed: ${(e as Error).message}`);
+    }
+  }
+
+  private noteAccount(did: string): void {
+    try {
+      this.opts.onAccount?.(did);
+    } catch (e) {
+      console.error(`jetstream-intake: onAccount failed: ${(e as Error).message}`);
     }
   }
 }

@@ -115,6 +115,30 @@ export function intakeCompare(result: "matched" | "only_relay" | "only_jetstream
   return intakeComparisons.pipe(Metric.tagged("result", result));
 }
 
+/** Account-status checks, one tick per check that finished. An intake's
+ *  `#account` event is only a hint; the account's own PDS is asked, and the
+ *  tick records what its answer did to the index. "active": nothing to do.
+ *  "set_aside": the account is deactivated, suspended or taken down, or is
+ *  deleted with the grace period still running, and its rows are not served.
+ *  "restored": it is active again and they are. "purged": its PDS still says
+ *  it is deleted after the grace period, and its rows are gone.
+ *  "own_account": one of the service's own accounts is inactive or deleted
+ *  at its PDS; nothing was changed, and this is an alarm. "unclear": the PDS
+ *  gave no usable answer. "dropped": the PDS or PLC stayed unreachable past
+ *  the retry budget. Neither of the last two changes anything. The periodic
+ *  sweep's checks tick the same outcomes, with a retry budget of one
+ *  attempt. */
+const intakeAccountChecks = Metric.counter("cocore.intake.accounts", {
+  description: "account-status checks by what the PDS's answer did to the index",
+});
+
+/** Counter for account-status checks, tagged by outcome. */
+export function intakeAccounts(
+  outcome: "active" | "set_aside" | "restored" | "purged" | "own_account" | "unclear" | "dropped",
+) {
+  return intakeAccountChecks.pipe(Metric.tagged("outcome", outcome));
+}
+
 /** OAuth session restore failures on the AppView (the sole session owner),
  *  tagged by a coarse reason so a dead service session is VISIBLE instead of
  *  surfacing only as a downstream 401 string. "needs_reauth" = the refresh

@@ -105,6 +105,15 @@ export class Exchange {
     this.store = cfg.db ? new SettlementStore(cfg.db) : null;
   }
 
+  /** Whether this receipt has been settled already, in this process or an
+   *  earlier one: the same two reads `onReceipt` begins with. For a caller
+   *  that goes over many old receipts and wants to pass by the settled ones
+   *  without a rejection outcome for each. */
+  isReceiptSettled(receiptUri: string): boolean {
+    if (this.settledByReceiptUri.has(receiptUri)) return true;
+    return this.store?.isReceiptSettled(receiptUri) ?? false;
+  }
+
   /** Process one receipt observation. Idempotent on receipt URI.
    *  Verifies the receipt's signature + payment authorization, then
    *  publishes a settlement record. The actual token movement (the

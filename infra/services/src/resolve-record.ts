@@ -34,6 +34,29 @@ export interface ResolverStore {
   upsert(rec: IndexedRecord): void;
 }
 
+/** The AppView store as the settlement resolver reads it.
+ *
+ *  The index stops serving the rows of an account that is inactive at its
+ *  PDS (deactivated, suspended, taken down, or deleted and inside the grace
+ *  period): they are set aside, and `store.get` does not see them. The PDS
+ *  of such an account refuses its records too. Left at that, a requester
+ *  who dispatches a job and then deactivates would never be charged, and
+ *  the provider who did the work never paid: the job and the payment
+ *  authorization the receipt points at could no longer be resolved from
+ *  anywhere. So this one reader also looks at the rows that are set aside.
+ *  The records were signed and indexed while the account was active; an
+ *  account going inactive afterwards does not un-authorize work that was
+ *  already done. Use it for the settlement resolver and nothing else. */
+export function settlementResolverStore(store: {
+  getEvenIfSetAside(uri: string): IndexedRecord | null;
+  upsert(rec: IndexedRecord): void;
+}): ResolverStore {
+  return {
+    get: (uri) => store.getEvenIfSetAside(uri),
+    upsert: (rec) => store.upsert(rec),
+  };
+}
+
 export interface PdsBackedResolverOptions {
   store: ResolverStore;
   /** A second local read, tried when `store.get` misses and before the PDS

@@ -28,6 +28,7 @@ import { Config, Duration, Effect, Metric, Option, Redacted, Schedule } from "ef
 
 import { Firehose, type IndexedRecord } from "@cocore/sdk";
 import {
+  AccountFollower,
   Indexer,
   IntakeCompare,
   JetstreamIntake,
@@ -57,7 +58,7 @@ import {
   resolveExchangeAuthority,
 } from "./exchange-authority.ts";
 import { createReceiptPipeline, type ReconcileOptions } from "./receipt-pipeline.ts";
-import { makePdsBackedResolver } from "./resolve-record.ts";
+import { makePdsBackedResolver, settlementResolverStore } from "./resolve-record.ts";
 import { closeServer, createShutdown } from "./shutdown.ts";
 
 // Optional secret: read as Redacted (never serializes into logs/traces)
@@ -148,6 +149,10 @@ const CONFIG = Effect.runSync(
     ),
     intake: Config.string("COCORE_INTAKE").pipe(Config.withDefault("relay")),
     jetstreamUrl: Config.string("COCORE_JETSTREAM_URL").pipe(Config.withDefault("")),
+    accountSweepHours: Config.integer("COCORE_ACCOUNT_SWEEP_HOURS").pipe(Config.withDefault(24)),
+    accountDeleteGraceDays: Config.integer("COCORE_ACCOUNT_DELETE_GRACE_DAYS").pipe(
+      Config.withDefault(7),
+    ),
     reconcileIntervalSeconds: Config.integer("COCORE_RECONCILE_INTERVAL_SECONDS").pipe(
       Config.withDefault(60),
     ),
@@ -395,6 +400,37 @@ async function main() {
   const indexer = new Indexer(store);
   indexer.subscribe(firehose);
 
+  // 1'. Account standing. Whichever transport feeds the indexer also hands
+  //     over the DID of every `#account` event it sees. Such an event is an
+  //     unsigned hint, so the follower asks the account's own PDS and acts on
+  //     that answer: an inactive account's rows are set aside, and rows set
+  //     aside come back when the PDS says the account is active again. A
+  //     deleted account's rows are set aside too, and removed only once its
+  //     PDS has said "deleted" for COCORE_ACCOUNT_DELETE_GRACE_DAYS: a PDS
+  //     can be wrong about that for a while, and a removal cannot be undone.
+  //     It also resumes any check a previous run left unfinished.
+  //
+  //     An account that was already gone before this ran, or whose event
+  //     was lost in a stream gap, never sends a hint. So the follower also
+  //     sweeps every account the index serves, at most once per
+  //     COCORE_ACCOUNT_SWEEP_HOURS (0 turns it off), and asks again about
+  //     the set-aside accounts every six hours. The time of the last run of
+  //     each is kept in the store, so a restart neither repeats one nor
+  //     postpones it.
+  //
+  //     The accounts this service writes as are exempt. Whatever a PDS says
+  //     about them, their rows stay served and the answer is logged as an
+  //     alarm: with the exchange's settlements hidden, nothing would settle.
+  const accounts = new AccountFollower({
+    store,
+    sweepEveryMs: Math.max(0, CONFIG.accountSweepHours) * 60 * 60 * 1000,
+    deleteGraceMs: Math.max(0, CONFIG.accountDeleteGraceDays) * 24 * 60 * 60 * 1000,
+    exempt: [EXCHANGE_DID, TREASURY_DID, AUTORESPOND_PROVIDER_DID],
+  });
+  accounts.subscribe(firehose);
+  accounts.start();
+  shutdown.onStop("account follower", () => accounts.stop());
+
   // 1a. Relay subscription. The AT Protocol firehose at
   //     `wss://bsky.network` mirrors every PDS commit from
   //     subscribed PDSes (including porcini, which hosts most
@@ -424,6 +460,7 @@ async function main() {
       unauthenticatedCommits: RELAY_UNAUTHENTICATED,
       ...(initialCursor !== undefined ? { initialCursor } : {}),
       ...(intakeCompare ? { onRecord: (rec, at) => intakeCompare.seen("relay", rec, at) } : {}),
+      onAccount: (did) => accounts.hint(did),
       setCursor: async (cursor: number) => {
         // Best-effort: cursor persistence on every event would dwarf
         // the actual indexing work. The runner debounces internally.
@@ -459,7 +496,10 @@ async function main() {
     })();
     jetstream = new JetstreamIntake({
       services: JETSTREAM_SERVICES,
-      ...(INTAKE_MODE === "jetstream" ? { out: firehose } : {}),
+      // In shadow mode the relay feeds the index, account events included.
+      ...(INTAKE_MODE === "jetstream"
+        ? { out: firehose, onAccount: (did: string) => accounts.hint(did) }
+        : {}),
       ...(intakeCompare
         ? {
             onRecord: (rec, at) => intakeCompare.seen("jetstream", rec, at),
@@ -613,9 +653,14 @@ async function main() {
     // the record's PDS (the source of truth) and back-fills the cache, so a
     // dead relay or a dropped mirror hint can no longer strand a receipt in
     // resolve-failed forever (the 2026-06 settlement stall). See
-    // resolve-record.ts.
+    // resolve-record.ts. It reads through `settlementResolverStore`, which
+    // also sees the rows of an account that went inactive at its PDS after
+    // the work was done: its PDS refuses those records, and without them the
+    // provider would never be paid. `held` is the same for a job or payment
+    // authorization its author deleted: the copy that is kept until the
+    // authorization expires.
     resolveRecord: makePdsBackedResolver({
-      store,
+      store: settlementResolverStore(store),
       held: (uri) => store.getHeldForSettlement(uri),
       runtime,
       log: (l) => console.error(l),
@@ -712,7 +757,7 @@ async function main() {
       Effect.sync(() => {
         if (summary.attempted > 0) {
           console.error(
-            `reconcile: scanned ${summary.scanned} receipts, attempted ${summary.attempted}, settled ${summary.settled}, still resolve-failed ${summary.stillResolveFailed}, rejected ${summary.rejected}, skipped-terminal ${summary.skippedRejected}`,
+            `reconcile: scanned ${summary.scanned} receipts, attempted ${summary.attempted}, settled ${summary.settled}, still resolve-failed ${summary.stillResolveFailed}, rejected ${summary.rejected}, skipped-terminal ${summary.skippedRejected}, restored accounts ${summary.restoredAccounts}`,
           );
         }
       }),
@@ -1081,6 +1126,9 @@ async function main() {
             mode: INTAKE_MODE,
             jetstream: jetstream ? { ...jetstream.getLiveness(), ...jetstream.getStats() } : null,
             compare: intakeCompare ? intakeCompare.snapshot() : null,
+            // Account-status checks: what the PDSes answered and what that
+            // did to the index.
+            accounts: accounts.getStats(),
           },
           // Quick at-a-glance counters across the ring buffer: helps operators
           // see "are we mostly resolve-failing, or mostly settling, or mostly
