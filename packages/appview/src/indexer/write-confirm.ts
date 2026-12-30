@@ -21,9 +21,10 @@
 //
 // Anything else leaves the index as it was: no proof, a proof that does not
 // verify, a PDS that still cannot be reached after a few tries. The wire
-// intake brings the same change later, and is the backstop. A delete that
-// ends that way is also remembered in the index (`noteUnprovenDelete`), as
-// the intake's are, so its proof is asked for again later.
+// intake brings the same change later, and is the backstop. A write or a
+// delete that ends with no answer either way is also remembered in the index
+// (`noteUnprovenWrite`, `noteUnprovenDelete`), as the intake's are, so its
+// proof is asked for again later.
 //
 // The URI of the row is built here from the DID, collection and record key.
 // No URI a PDS returns is ever used as a key into the index.
@@ -39,6 +40,7 @@ import {
   fetchVerifiedRecord,
   type IntakeDeps,
   type RecordPath,
+  type UnprovenWrite,
 } from "./jetstream-intake.ts";
 
 const runtime = makeRuntime({ serviceName: "cocore-appview" });
@@ -48,6 +50,7 @@ interface ConfirmedIndex {
   ingest(ev: FirehoseEvent): boolean;
   remove(del: RecordDeletion): boolean;
   noteUnprovenDelete(del: RecordDeletion): void;
+  noteUnprovenWrite(write: UnprovenWrite): void;
 }
 
 /** The rows as the confirmer watches them. The `Store` is one. */
@@ -111,25 +114,41 @@ export class WriteConfirmer {
   /** The PDS says it now holds `cid` at `path`. Index the record if the
    *  repo proves it. Never rejects. */
   written(path: RecordPath, cid: string): Promise<Confirmation> {
-    return this.inOrder(path, "publish", async (watch) => {
-      const outcome = await fetchVerifiedRecord(this.deps, { ...path, cid });
-      if (outcome.kind === "rejected") return { refused: outcome.reason };
-      // Superseded: the repo does not hold that CID at that path. Either a
-      // later write replaced it (and confirms itself), or the PDS never
-      // committed what it reported. There is nothing proven to index.
-      if (outcome.kind !== "verified") return "unchanged";
-      if (watch.changed()) return "unchanged";
-      const rec = outcome.record;
-      const indexed = this.index.ingest({
-        uri: rec.uri,
-        cid: rec.cid,
-        collection: rec.collection,
-        repo: rec.repo,
-        rkey: rec.rkey,
-        record: rec.body,
-      });
-      return indexed ? "indexed" : "unchanged";
-    });
+    return this.inOrder(
+      path,
+      "publish",
+      async (watch) => {
+        const outcome = await fetchVerifiedRecord(this.deps, { ...path, cid });
+        if (outcome.kind === "rejected") return { refused: outcome.reason };
+        if (outcome.kind === "unproven") {
+          return { refused: "the PDS served no proof of the record" };
+        }
+        // Superseded: the repo does not hold that CID at that path. Either a
+        // later write replaced it (and confirms itself), or the PDS never
+        // committed what it reported. There is nothing proven to index.
+        if (outcome.kind !== "verified") return "unchanged";
+        if (watch.changed()) return "unchanged";
+        const rec = outcome.record;
+        const indexed = this.index.ingest({
+          uri: rec.uri,
+          cid: rec.cid,
+          collection: rec.collection,
+          repo: rec.repo,
+          rkey: rec.rkey,
+          record: rec.body,
+        });
+        return indexed ? "indexed" : "unchanged";
+      },
+      // No answer either way. Nothing is indexed; the question is kept.
+      () =>
+        this.index.noteUnprovenWrite({
+          uri: uriOf(path),
+          cid,
+          collection: path.collection,
+          repo: path.did,
+          rkey: path.rkey,
+        }),
+    );
   }
 
   /** The PDS says `path` holds nothing (it deleted the record, or reports

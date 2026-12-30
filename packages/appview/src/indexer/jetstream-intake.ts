@@ -37,6 +37,11 @@
 // PDS serves no proof for an account that has just gone inactive, and the
 // row would otherwise be served again when the account returns.
 //
+// The same goes for a create or an update that ends with no answer either
+// way. Nothing is indexed, and the hint is handed to `onUnprovenWrite`: the
+// record would otherwise never be indexed, because nothing announces it a
+// second time when its account is active again.
+//
 // Delivery is at-least-once. The persisted cursor never moves past an event
 // that is still being verified or retried, and a reconnect rewinds a few
 // seconds, so a crash or a flaky PDS replays rather than drops. Indexing is
@@ -230,9 +235,22 @@ export type VerifyOutcome =
   /** The author's repo no longer holds this CID at this path (updated or
    *  deleted since the hint), or never did. Nothing to index. */
   | { kind: "superseded" }
+  /** The PDS served no proof, so nothing says what the path holds. Nothing
+   *  to index, and nothing learned. */
+  | { kind: "unproven" }
   /** The PDS returned a proof that does not verify against the author's
    *  signing key, even after re-resolving the DID document. */
   | { kind: "rejected"; reason: string };
+
+/** A create or update the index heard of and could not prove: where the
+ *  record is said to be, and the CID it is said to have. */
+export interface UnprovenWrite {
+  uri: string;
+  cid: string;
+  collection: string;
+  repo: string;
+  rkey: string;
+}
 
 /** Fetch and verify one hinted record. Throws only for transient failures
  *  (identity resolution, network, PDS 5xx); the caller retries those. */
@@ -243,7 +261,7 @@ export async function fetchVerifiedRecord(
   const attempt = async (forceRefresh: boolean): Promise<VerifyOutcome | "bad-proof"> => {
     const { pds, signingKey } = await deps.resolveIdentity(hint.did, forceRefresh);
     const proof = await deps.fetchRecordProof(pds, hint);
-    if (proof === null) return { kind: "superseded" };
+    if (proof === null) return { kind: "unproven" };
 
     let blocks: Awaited<ReturnType<typeof readCar>>["blocks"];
     try {
@@ -470,6 +488,12 @@ export interface JetstreamIntakeOpts {
    *  account's PDS says it is active (see account-status.ts). It must return
    *  quickly. Omit in shadow mode. */
   onUnprovenDelete?: (del: RecordDeletion) => void;
+  /** The same for a create or update hint: nothing was indexed, and the
+   *  callee remembers the hint so the proof is asked for again. Called only
+   *  for the newest hint in hand for its record: when a later one arrived
+   *  meanwhile, that one says what the path holds. It must return quickly.
+   *  Omit in shadow mode. */
+  onUnprovenWrite?: (write: UnprovenWrite) => void;
   /** Called with the DID of every account event. Jetstream sends these for
    *  every repo on the network, whatever the collection filter, and like
    *  everything it sends they are unauthenticated: the callee asks the
@@ -491,6 +515,9 @@ export interface JetstreamIntakeOpts {
 export interface JetstreamIntakeStats {
   hints: number;
   verified: number;
+  /** Record hints with nothing to index: the repo holds something else at
+   *  that path by now, or its PDS served no proof at all. Delete hints for a
+   *  path that holds a record again are counted here too. */
   superseded: number;
   rejected: number;
   retried: number;
@@ -805,15 +832,20 @@ export class JetstreamIntake {
         console.error(`jetstream-intake: onRecord failed: ${(e as Error).message}`);
       }
       if (this.opts.out) await this.opts.out.dispatch(outcome.record);
-    } else if (outcome.kind === "superseded") {
+    } else if (outcome.kind === "superseded" || outcome.kind === "unproven") {
+      // Counted together, as they always were: either way there was no
+      // record to index. Only the second leaves a question behind.
       this.counts.superseded += 1;
       this.reportSkipped(job, "superseded");
+      if (outcome.kind === "unproven") this.noteUnprovenWrite(job, hint);
     } else {
       this.counts.rejected += 1;
       console.error(`jetstream-intake: rejected ${job.key}: ${outcome.reason}`);
       this.reportSkipped(job, "rejected");
+      this.noteUnprovenWrite(job, hint);
     }
-    record(runtime, Metric.increment(metrics.intakeRecords(outcome.kind)));
+    const counted = outcome.kind === "unproven" ? "superseded" : outcome.kind;
+    record(runtime, Metric.increment(metrics.intakeRecords(counted)));
     this.finish(job);
   }
 
@@ -867,6 +899,25 @@ export class JetstreamIntake {
     }
   }
 
+  private noteUnprovenWrite(job: Job, hint: RecordHint): void {
+    // Only the newest hint for a record is worth asking about again. If a
+    // later one arrived while this one was in hand (an update, or a delete),
+    // that one says what the path holds now, and is remembered in its turn
+    // if it cannot be proven either.
+    if (this.latest.get(job.uri) !== job.key) return;
+    try {
+      this.opts.onUnprovenWrite?.({
+        uri: job.uri,
+        cid: hint.cid,
+        collection: hint.collection,
+        repo: hint.did,
+        rkey: hint.rkey,
+      });
+    } catch (e) {
+      console.error(`jetstream-intake: onUnprovenWrite failed: ${(e as Error).message}`);
+    }
+  }
+
   /** A hint has its answer. If the same hint arrived again while it was in
    *  hand, the answer may be older than that arrival: ask once more. */
   private finish(job: Job): void {
@@ -888,8 +939,9 @@ export class JetstreamIntake {
         `jetstream-intake: giving up on ${job.key} after ${job.attempt + 1} attempts: ${message}`,
       );
       this.reportSkipped(job, "dropped");
-      // A delete that was never answered is still a question.
-      if (!isRecordHint(job.hint)) this.noteUnprovenDelete(job.hint);
+      // A hint that was never answered is still a question.
+      if (isRecordHint(job.hint)) this.noteUnprovenWrite(job, job.hint);
+      else this.noteUnprovenDelete(job.hint);
       // `finish`, not `settle`: if the same hint arrived again while this one
       // was failing, that arrival has had no attempt of its own yet.
       this.finish(job);

@@ -423,6 +423,9 @@ async function main() {
   //     alarm: with the exchange's settlements hidden, nothing would settle.
   const accounts = new AccountFollower({
     store,
+    // A write the index could not prove when it heard of it is sent on
+    // here once its repo proves it, as the intake sends a proven record.
+    out: firehose,
     sweepEveryMs: Math.max(0, CONFIG.accountSweepHours) * 60 * 60 * 1000,
     deleteGraceMs: Math.max(0, CONFIG.accountDeleteGraceDays) * 24 * 60 * 60 * 1000,
     exempt: [EXCHANGE_DID, TREASURY_DID, AUTORESPOND_PROVIDER_DID],
@@ -497,14 +500,15 @@ async function main() {
     jetstream = new JetstreamIntake({
       services: JETSTREAM_SERVICES,
       // In shadow mode the relay feeds the index, account events included.
-      // A delete hint it could not get a proof for is remembered in the
-      // index, and the account follower asks again once the account's PDS
-      // says it is active.
+      // A hint it could not get a proof for, of a delete or of a write, is
+      // remembered in the index, and the account follower asks again once
+      // the account's PDS says it is active.
       ...(INTAKE_MODE === "jetstream"
         ? {
             out: firehose,
             onAccount: (did: string) => accounts.hint(did),
             onUnprovenDelete: (del) => indexer.noteUnprovenDelete(del),
+            onUnprovenWrite: (write) => indexer.noteUnprovenWrite(write),
           }
         : {}),
       ...(intakeCompare

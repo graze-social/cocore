@@ -79,6 +79,20 @@
 // account its PDS says is active is not kept hidden for want of a proof
 // about one of its records. The delete stays remembered, and the next look
 // asks again.
+//
+// Writes that could not be proven are settled here as well. A record is
+// indexed only on a signed proof that its repo holds that CID at that path,
+// and a PDS that serves no proof of a delete for an inactive account serves
+// none of a write either. So a record written just before its account went
+// inactive is not indexed when the index hears of it, and nothing announces
+// it a second time when the account returns. The index remembers such a
+// write (`unproven_writes` in store.ts). Whenever the account's PDS says
+// `active`, the proof is asked for once more for each write remembered for
+// that account, and a record the signed commit holds is sent on to be
+// indexed, exactly as on the intake. That is done after the account's rows
+// are served again, not before: a record that is only late keeps nothing
+// waiting. Accounts with a write still to be proven are asked about with
+// the set-aside accounts, every few hours.
 
 import { IdResolver } from "@atproto/identity";
 import { makeRuntime, metrics, record, type O11yRuntime } from "@cocore/o11y";
@@ -89,10 +103,12 @@ import type { Store } from "../store.ts";
 import {
   defaultIntakeDeps,
   fetchVerifiedDeletion,
+  fetchVerifiedRecord,
   isPublicHttpsOrigin,
   type DeletionOutcome,
   type IntakeDeps,
   type RecordPath,
+  type VerifyOutcome,
 } from "./jetstream-intake.ts";
 
 const runtime: O11yRuntime = makeRuntime({ serviceName: "cocore-appview" });
@@ -144,14 +160,15 @@ const DEFAULT_SWEEP_GAP_MS = 250;
 /** Store key for when the last sweep finished (unix ms). Kept in the store
  *  so a restart does not start another one. */
 const SWEEP_FINISHED_KEY = "account_sweep_finished_ms";
-/** How many times the proof for a remembered delete is asked for again
- *  while the account's PDS says the account is active and still serves no
- *  usable proof. A reference PDS answers the first of them. One that answers
- *  a missing record with an error never will, and without a limit every
- *  record deleted there would cost a request on every look at its account,
- *  for good. After the last one the delete is forgotten and the row stays,
- *  which is what happened to every such delete before they were remembered. */
-const UNPROVEN_DELETE_ASKS = 3;
+/** How many times the proof for a remembered delete or write is asked for
+ *  again while the account's PDS says the account is active and still serves
+ *  no usable proof. A reference PDS answers the first of them. One that
+ *  answers a missing record with an error never will, and without a limit
+ *  every record deleted there would cost a request on every look at its
+ *  account, for good. After the last one the delete is forgotten and the row
+ *  stays, or the write is forgotten and is not indexed, which is what
+ *  happened to every one of them before they were remembered. */
+const UNPROVEN_ASKS = 3;
 /** A proof is the repo as it was when the PDS answered. If the row was
  *  written, removed or reported deleted again while the answer was on its
  *  way, the answer is asked for afresh, this many times at most per look. */
@@ -315,6 +332,11 @@ export interface AccountFollowerOpts {
    *  proven when the index heard of them. Defaults to the intake's own:
    *  the DID document, then the account's PDS. */
   proofDeps?: IntakeDeps;
+  /** Where a remembered write goes once its repo proves it: the Firehose
+   *  the intake dispatches into, so the index and everything else that acts
+   *  on a newly proven record act on this one. Without it remembered writes
+   *  are left as they are. */
+  out?: CocoreFirehose;
   retryDelaysMs?: readonly number[];
   batchRows?: number;
   /** Interval between re-checks of every set-aside account. 0 turns the
@@ -371,12 +393,20 @@ export interface AccountFollowerStats {
   /** Remembered deletes given up on: the account's PDS said it was active
    *  and still served no usable proof, look after look. The row stays. */
   deletesGivenUp: number;
+  /** Remembered writes whose proof was served on a later look: the author's
+   *  repo holds that record, and it was sent on to be indexed. */
+  writesProven: number;
+  /** Remembered writes given up on: the account's PDS said it was active
+   *  and still served no usable proof, look after look. Nothing is indexed. */
+  writesGivenUp: number;
   /** Checks queued, running or waiting on a retry. */
   pending: number;
   /** Deletes the index heard of and could not prove, remembered right now
    *  for all accounts. Each is asked about again when its account's PDS
    *  says the account is active. */
   unprovenDeletes: number;
+  /** The same for writes: heard of, not proven, and so not indexed. */
+  unprovenWrites: number;
   /** Accounts whose rows are set aside right now. */
   inactiveAccounts: number;
   /** Those of them whose PDS says they are deleted: their rows are removed
@@ -419,6 +449,7 @@ export class AccountFollower {
   private store: Store;
   private deps: AccountStatusDeps;
   private proofDeps: IntakeDeps;
+  private out: CocoreFirehose | undefined;
   private retryDelays: readonly number[];
   private batchRows: number;
   private recheckMs: number;
@@ -458,12 +489,15 @@ export class AccountFollower {
     dropped: 0,
     deletesProven: 0,
     deletesGivenUp: 0,
+    writesProven: 0,
+    writesGivenUp: 0,
   };
 
   constructor(opts: AccountFollowerOpts) {
     this.store = opts.store;
     this.deps = opts.deps ?? defaultAccountStatusDeps();
     this.proofDeps = opts.proofDeps ?? defaultIntakeDeps();
+    this.out = opts.out;
     this.retryDelays = opts.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS;
     this.batchRows = Math.max(1, opts.batchRows ?? DEFAULT_BATCH_ROWS);
     this.recheckMs = Math.max(0, opts.recheckMs ?? DEFAULT_RECHECK_MS);
@@ -555,9 +589,12 @@ export class AccountFollower {
     });
   }
 
-  /** Ask again about every account whose rows are set aside. */
+  /** Ask again about every account whose rows are set aside, and about
+   *  every account with a write that is still to be proven: an active
+   *  account that has no served rows is not part of a sweep. */
   recheckInactive(): void {
-    for (const did of this.store.inactiveRepos()) this.hint(did);
+    const dids = new Set([...this.store.inactiveRepos(), ...this.store.unprovenWriteRepos()]);
+    for (const did of dids) this.hint(did);
   }
 
   /** Run `recheckInactive` unless one ran within the last `recheckMs`, in
@@ -602,6 +639,7 @@ export class AccountFollower {
       ...this.counts,
       pending: this.checks.size,
       unprovenDeletes: this.store.unprovenDeleteCount(),
+      unprovenWrites: this.store.unprovenWriteCount(),
       inactiveAccounts: this.store.inactiveRepos().length,
       deletedAccounts: this.store.inactiveRepos("deleted").length,
       lastRecheckAt: rechecked > 0 ? new Date(rechecked).toISOString() : null,
@@ -741,6 +779,22 @@ export class AccountFollower {
       this.log(`accounts: could not apply ${standing.kind} to ${did}: ${(err as Error).message}`);
       this.checks.delete(did);
       return;
+    }
+    if (standing.kind === "active") {
+      // Its PDS serves record proofs, so the writes it would not prove
+      // earlier are asked about again. After `apply`, not before it: the
+      // account's rows do not wait for a record that is only late.
+      try {
+        await this.settleWrites(did);
+      } catch (err) {
+        if (this.stopped) return;
+        if (check.sweep) this.leaveForNextSweep(did, err);
+        else this.retryOrDrop(did, check, err);
+        return;
+      }
+      // Stopped part of the way through: the check stays queued in the
+      // store, and the next start asks about the rest.
+      if (this.stopped) return;
     }
     if (check.again && !this.stopped) {
       this.enqueue(did, check);
@@ -952,7 +1006,7 @@ export class AccountFollower {
       // Active, and still no usable proof: none served, or one that does
       // not verify. The row stays. Ask on a later look, a few times.
       const asked = this.store.unprovenDeleteAskedAgain(note.uri);
-      if (asked >= UNPROVEN_DELETE_ASKS) {
+      if (asked >= UNPROVEN_ASKS) {
         this.store.forgetUnprovenDelete(note.uri);
         this.counts.deletesGivenUp += 1;
         const why = outcome.kind === "rejected" ? outcome.reason : "its PDS serves no proof";
@@ -964,6 +1018,82 @@ export class AccountFollower {
     }
     // The row kept changing under the answers. It stays remembered, and the
     // next look at the account asks again.
+  }
+
+  /** Ask again about every write remembered for this account. Called when
+   *  its PDS has just said the account is active and its rows are served.
+   *  Throws when the DID document or the PDS cannot be asked right now; what
+   *  was settled before that stays settled, and the look is tried again. */
+  private async settleWrites(did: string): Promise<void> {
+    const out = this.out;
+    if (!out) return;
+    let after = "";
+    for (;;) {
+      const page = this.store.unprovenWrites(did, after);
+      if (page.length === 0) return;
+      for (const note of page) {
+        if (this.stopped) return;
+        await this.settleWrite(note.uri, out);
+        after = note.uri;
+      }
+    }
+  }
+
+  /** One remembered write. The record is indexed on a signed proof that its
+   *  repo holds that CID at that path and on nothing else. */
+  private async settleWrite(uri: string, out: CocoreFirehose): Promise<void> {
+    for (let attempt = 0; attempt < FRESH_PROOF_TRIES; attempt += 1) {
+      // Read again each time round: a newer hint for the path takes the
+      // entry's place, and a proof of anything at the path removes it.
+      const note = this.store.unprovenWrite(uri);
+      if (note === null) return;
+      // As for a delete: whatever the intake or the write routes did to
+      // this row while the proof was on its way is at least as new.
+      const watch = this.store.watchRow(uri);
+      let outcome: VerifyOutcome;
+      try {
+        outcome = await fetchVerifiedRecord(this.proofDeps, note);
+        if (this.stopped) return;
+        if (watch.changed()) continue;
+      } finally {
+        watch.close();
+      }
+      if (outcome.kind === "verified") {
+        // Settled before the record is sent on, and only this hint: one
+        // that arrives for the path while the listeners run is a new
+        // question.
+        this.store.forgetUnprovenWrite(uri, note.cid);
+        this.counts.writesProven += 1;
+        this.log(
+          `accounts: ${uri} was reported written while its PDS served no proof; its repo proves it now, and it is indexed like any proven record`,
+        );
+        // Through the same door as a record the intake has just proven, so
+        // whatever acts on a newly indexed record acts on this one.
+        await out.dispatch(outcome.record);
+        return;
+      }
+      if (outcome.kind === "superseded") {
+        // The repo holds something else at that path, or nothing: the
+        // record was replaced or deleted since, and that change had a hint
+        // of its own. There is nothing left to ask.
+        this.store.forgetUnprovenWrite(uri, note.cid);
+        return;
+      }
+      // Active, and still no usable proof: none served, or one that does
+      // not verify. Nothing is indexed. Ask on a later look, a few times.
+      const asked = this.store.unprovenWriteAskedAgain(uri);
+      if (asked >= UNPROVEN_ASKS) {
+        this.store.forgetUnprovenWrite(uri, note.cid);
+        this.counts.writesGivenUp += 1;
+        const why = outcome.kind === "rejected" ? outcome.reason : "its PDS serves no proof";
+        this.log(
+          `accounts: giving up on proving ${uri} written after asking ${asked} more times while its account was active (${why}); it is not indexed`,
+        );
+      }
+      return;
+    }
+    // The row kept changing under the answers. The write stays remembered
+    // if it still is, and the next look at the account asks again.
   }
 
   /** Bring an account's set-aside rows back and serve it again. */

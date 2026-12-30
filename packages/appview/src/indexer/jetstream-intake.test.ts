@@ -34,6 +34,7 @@ import {
   type RecordHint,
   type SocketFactory,
   type SocketHandlers,
+  type UnprovenWrite,
 } from "./jetstream-intake.ts";
 
 const DID = "did:plc:testprovider0000000000000";
@@ -232,7 +233,7 @@ describe("fetchVerifiedRecord", () => {
     expect(outcome.kind).toBe("superseded");
   });
 
-  it("treats a PDS that has no such record as superseded", async () => {
+  it("leaves a hint unproven when the PDS serves no proof: that says nothing about the repo", async () => {
     const repo = await makeRepo();
     const deps = depsFor(repo.signingKey, async () => null);
     const outcome = await fetchVerifiedRecord(deps, {
@@ -241,7 +242,9 @@ describe("fetchVerifiedRecord", () => {
       rkey: "r1",
       cid: await repo.cidOf("r1"),
     });
-    expect(outcome.kind).toBe("superseded");
+    // Not "superseded": the repo holds exactly this record. The PDS would
+    // not say so, which is what it does for an account that is inactive.
+    expect(outcome.kind).toBe("unproven");
   });
 
   it("rejects bytes that are not a CAR at all", async () => {
@@ -510,11 +513,18 @@ async function harness(opts: { shadow?: boolean; retryDelaysMs?: number[] } = {}
   const reported: IndexedRecord[] = [];
   const skipped: string[] = [];
   const unproven: RecordDeletion[] = [];
+  const unprovenWrites: UnprovenWrite[] = [];
   const cursors: number[] = [];
   const intake = new JetstreamIntake({
     services: ["wss://a.example/subscribe", "wss://b.example/subscribe"],
     // As the services process wires it: nothing is remembered in shadow mode.
-    ...(opts.shadow ? {} : { out, onUnprovenDelete: (del) => unproven.push(del) }),
+    ...(opts.shadow
+      ? {}
+      : {
+          out,
+          onUnprovenDelete: (del) => unproven.push(del),
+          onUnprovenWrite: (write) => unprovenWrites.push(write),
+        }),
     onRecord: (rec) => reported.push(rec),
     onSkipped: (rec, reason) => skipped.push(`${reason} ${rec.uri}`),
     initialCursor: T0,
@@ -539,6 +549,7 @@ async function harness(opts: { shadow?: boolean; retryDelaysMs?: number[] } = {}
     reported,
     skipped,
     unproven,
+    unprovenWrites,
     cursors,
     intake,
     push,
@@ -781,6 +792,123 @@ describe("JetstreamIntake", () => {
     } finally {
       logged.mockRestore();
     }
+    await h.intake.stop();
+  });
+
+  it("indexes nothing, and passes the hint on, when the PDS serves no proof of a record", async () => {
+    const h = await harness();
+    h.deps.fetchRecordProof = async () => null;
+    h.push(commitFrame(h.hint, T0 + 100));
+    await h.intake.idle();
+
+    expect(h.dispatched).toHaveLength(0);
+    // Counted and reported as it always was. What is new is that the
+    // question is kept.
+    expect(h.intake.getStats()).toMatchObject({ superseded: 1, unproven: 0, pending: 0 });
+    expect(h.skipped).toEqual([`superseded ${URI}`]);
+    expect(h.unprovenWrites).toEqual([
+      { uri: URI, cid: h.hint.cid, collection: RECEIPT, repo: DID, rkey: "r1" },
+    ]);
+    expect(h.unproven).toEqual([]);
+    await h.intake.stop();
+  });
+
+  it("passes on a record hint whose proof does not verify, and indexes nothing", async () => {
+    const h = await harness();
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const stranger = await Secp256k1Keypair.create();
+      h.deps.resolveIdentity = async () => ({ pds: PDS, signingKey: stranger.did() });
+      h.push(commitFrame(h.hint, T0 + 100));
+      await h.intake.idle();
+
+      expect(h.dispatched).toHaveLength(0);
+      expect(h.intake.getStats()).toMatchObject({ rejected: 1, pending: 0 });
+      expect(h.unprovenWrites.map((w) => `${w.uri} ${w.cid}`)).toEqual([`${URI} ${h.hint.cid}`]);
+    } finally {
+      logged.mockRestore();
+    }
+    await h.intake.stop();
+  });
+
+  it("passes on a record hint it gave up on because the PDS stayed unreachable", async () => {
+    const h = await harness({ retryDelaysMs: [5, 5] });
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      h.deps.fetchRecordProof = async () => {
+        throw new Error("getRecord 503");
+      };
+      h.push(commitFrame(h.hint, T0 + 100));
+      await waitFor(() => h.intake.getStats().dropped === 1);
+
+      expect(h.dispatched).toHaveLength(0);
+      expect(h.unprovenWrites.map((w) => `${w.uri} ${w.cid}`)).toEqual([`${URI} ${h.hint.cid}`]);
+    } finally {
+      logged.mockRestore();
+    }
+    await h.intake.stop();
+  });
+
+  it("passes nothing on for a record it indexed, or for one its repo has replaced", async () => {
+    const h = await harness();
+    const oldCid = h.hint.cid;
+    await h.repo.update("r1", { ...h.repo.body, model: "changed" });
+    // The proof shows another CID at that path: the repo has answered.
+    h.push(commitFrame({ ...h.hint, cid: oldCid }, T0 + 100));
+    await h.intake.idle();
+    h.push(commitFrame({ ...h.hint, cid: await h.repo.cidOf("r1") }, T0 + 200, "update"));
+    await h.intake.idle();
+
+    expect(h.intake.getStats()).toMatchObject({ verified: 1, superseded: 1 });
+    expect(h.unprovenWrites).toEqual([]);
+    await h.intake.stop();
+  });
+
+  it("passes on only the newest hint for a record when an older one is answered late", async () => {
+    const h = await harness({ retryDelaysMs: [20] });
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const first = h.hint.cid;
+      // The first write cannot be asked about, and waits on a retry.
+      h.deps.fetchRecordProof = async () => {
+        throw new Error("getRecord 503");
+      };
+      h.push(commitFrame(h.hint, T0 + 100));
+      await h.intake.idle();
+      expect(h.intake.getStats()).toMatchObject({ retried: 1 });
+
+      // The record is written again, and the PDS serves no proof of that
+      // one: it is the newest thing known about the path, and is passed on.
+      await h.repo.update("r1", { ...h.repo.body, model: "changed" });
+      const second = await h.repo.cidOf("r1");
+      h.deps.fetchRecordProof = async () => null;
+      h.push(commitFrame({ ...h.hint, cid: second }, T0 + 200, "update"));
+      await h.intake.idle();
+      expect(h.unprovenWrites.map((w) => w.cid)).toEqual([second]);
+
+      // The first one's retry ends the same way. It is not passed on over
+      // the newer one: asked about later, its CID would be found replaced,
+      // and the write that replaced it would have been forgotten for it.
+      await waitFor(() => h.intake.getStats().superseded === 2);
+      await h.intake.idle();
+      expect(h.intake.getStats()).toMatchObject({ pending: 0 });
+      expect(h.unprovenWrites.map((w) => w.cid)).toEqual([second]);
+      expect(first).not.toBe(second);
+    } finally {
+      logged.mockRestore();
+    }
+    await h.intake.stop();
+  });
+
+  it("in shadow mode remembers nothing about a record it could not prove", async () => {
+    const h = await harness({ shadow: true });
+    h.deps.fetchRecordProof = async () => null;
+    h.push(commitFrame(h.hint, T0 + 100));
+    await h.intake.idle();
+
+    expect(h.intake.getStats()).toMatchObject({ superseded: 1 });
+    expect(h.skipped).toEqual([`superseded ${URI}`]);
+    expect(h.unprovenWrites).toEqual([]);
     await h.intake.stop();
   });
 

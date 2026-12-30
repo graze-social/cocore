@@ -365,6 +365,34 @@ CREATE TABLE IF NOT EXISTS unproven_deletes (
   noted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS unproven_deletes_repo_idx ON unproven_deletes(repo);
+
+-- Writes the index heard of and could not prove: the other half of
+-- unproven_deletes. A create or an update reaches the index as a hint too,
+-- and the record is indexed only when a signed proof shows that CID at that
+-- path. When the author's PDS serves no such proof nothing is indexed, and
+-- the hint is listed here so the proof is asked for again once the PDS says
+-- the account is active (see indexer/account-status.ts). Without the list a
+-- record written just before its account went inactive is never indexed: its
+-- PDS serves no record proof while the account is inactive, and nothing
+-- announces the record a second time when the account returns.
+--
+-- One entry per path, with the CID of the newest hint for it. There is no
+-- row to tie an entry to, so the list is bounded another way: a hint is
+-- listed only for an account the index already holds rows for, and only up
+-- to UNPROVEN_WRITES_PER_REPO of them per account. An entry goes when a
+-- write or a delete at its path is proven by anything, when asking again
+-- settles it or is given up on, and when the account's rows are removed or
+-- wiped. The asked column counts as it does for a delete.
+CREATE TABLE IF NOT EXISTS unproven_writes (
+  uri TEXT PRIMARY KEY,
+  cid TEXT NOT NULL,
+  repo TEXT NOT NULL,
+  collection TEXT NOT NULL,
+  rkey TEXT NOT NULL,
+  asked INTEGER NOT NULL DEFAULT 0,
+  noted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS unproven_writes_repo_idx ON unproven_writes(repo);
 `;
 
 const RECORD_COLUMNS = "uri, cid, collection, repo, rkey, body, indexed_at";
@@ -400,6 +428,21 @@ interface UnprovenDelete extends RepoPath {
   asked: number;
 }
 
+/** A write the index heard of and could not prove: see unproven_writes. */
+interface UnprovenWrite extends RepoPath {
+  uri: string;
+  /** The CID the newest hint for this path named. */
+  cid: string;
+  /** How many times the proof was asked for again and still not served. */
+  asked: number;
+}
+
+/** The most writes remembered for one account. Each costs a request to the
+ *  account's PDS when it is asked about again, so this is also the most one
+ *  look at an account can cost. A real account leaves a handful: the writes
+ *  of its last moments before it went inactive. */
+export const UNPROVEN_WRITES_PER_REPO = 1_000;
+
 /** `expiresAt` of a record body as epoch ms, or null when there is none to
  *  read. */
 function expiresAtMs(body: unknown): number | null {
@@ -430,7 +473,8 @@ export interface RowWatch {
  *  `backInRepo` runs for every write that is applied: the record is in its
  *  repo again, in whichever table its account's rows are. It drops the copy
  *  of a deleted record that is kept for the exchange (settlement_holds), and
- *  the note of a delete that could not be proven (unproven_deletes). */
+ *  what was remembered about a delete or a write at that path that could not
+ *  be proven (unproven_deletes, unproven_writes). */
 function prepareWriter(
   db: DB,
   table: "records" | "records_set_aside",
@@ -531,6 +575,10 @@ export class Store {
   private dropRepoUnprovenStmt;
   private unprovenForRepoStmt;
   private unprovenAskedStmt;
+  private noteUnprovenWriteStmt;
+  private forgetUnprovenWriteStmt;
+  private dropRepoUnprovenWritesStmt;
+  private hasUnprovenWriteStmt;
   private rowWatches = new Map<string, Set<{ changed: boolean }>>();
 
   constructor(path: string) {
@@ -539,9 +587,14 @@ export class Store {
     this.db.exec(SCHEMA);
     this.unholdStmt = this.db.prepare(`DELETE FROM settlement_holds WHERE uri = ?`);
     this.forgetUnprovenStmt = this.db.prepare(`DELETE FROM unproven_deletes WHERE uri = ?`);
+    this.forgetUnprovenWriteStmt = this.db.prepare(`DELETE FROM unproven_writes WHERE uri = ?`);
     this.backInRepo = (uri) => {
       this.unholdStmt.run(uri);
       this.forgetUnprovenStmt.run(uri);
+      // A write at this path has just been proven and applied. A proof is
+      // the repo as it stands, so a hint for this path that could not be
+      // proven earlier is either this write or one it replaced.
+      this.forgetUnprovenWriteStmt.run(uri);
     };
     this.served = prepareWriter(this.db, "records", this.backInRepo);
     this.setAside = prepareWriter(this.db, "records_set_aside", this.backInRepo);
@@ -562,6 +615,29 @@ export class Store {
     );
     this.unprovenAskedStmt = this.db.prepare(
       `UPDATE unproven_deletes SET asked = asked + 1 WHERE uri = ? RETURNING asked`,
+    );
+    // Listed only for an account the index holds rows for (the same test as
+    // holdsRowsOf), and only while the account has fewer than the cap. A
+    // newer hint for a path that is listed already takes its place whatever
+    // the count, and starts its asking again; the same hint heard twice
+    // changes nothing.
+    this.noteUnprovenWriteStmt = this.db.prepare(
+      `INSERT INTO unproven_writes (uri, cid, repo, collection, rkey)
+         SELECT @uri, @cid, @did, @collection, @rkey
+          WHERE (EXISTS (SELECT 1 FROM inactive_repos WHERE did = @did)
+                 OR EXISTS (SELECT 1 FROM records WHERE repo = @did))
+            AND (EXISTS (SELECT 1 FROM unproven_writes WHERE uri = @uri)
+                 OR (SELECT COUNT(*) FROM unproven_writes WHERE repo = @did) < @cap)
+       ON CONFLICT(uri) DO UPDATE SET
+         asked = CASE WHEN unproven_writes.cid = excluded.cid
+                      THEN unproven_writes.asked ELSE 0 END,
+         noted_at = CASE WHEN unproven_writes.cid = excluded.cid
+                         THEN unproven_writes.noted_at ELSE CURRENT_TIMESTAMP END,
+         cid = excluded.cid`,
+    );
+    this.dropRepoUnprovenWritesStmt = this.db.prepare(`DELETE FROM unproven_writes WHERE repo = ?`);
+    this.hasUnprovenWriteStmt = this.db.prepare(
+      `SELECT 1 FROM unproven_writes WHERE repo = ? LIMIT 1`,
     );
     this.inactiveStatusStmt = this.db.prepare(
       `SELECT status, since FROM inactive_repos WHERE did = ?`,
@@ -656,8 +732,10 @@ export class Store {
     // aside is treated like a served one: the requester's half of a job in
     // flight is kept for the exchange whichever table it was in.
     this.deleteHoldingTxn = this.db.transaction((uri: string, nowMs: number) => {
-      // The row goes on proof, so nothing about this path is unproven now.
+      // The row goes on proof, so nothing about this path is unproven now:
+      // not a delete of it, and not a write the delete came after.
       this.forgetUnprovenStmt.run(uri);
+      this.forgetUnprovenWriteStmt.run(uri);
       const row = (this.getStmt.get(uri) ?? this.getSetAsideStmt.get(uri)) as StoredRow | undefined;
       if (!row) return false;
       if (
@@ -822,6 +900,9 @@ export class Store {
                      (SELECT 1 FROM records_set_aside s WHERE s.uri = unproven_deletes.uri))`,
         )
         .run(did);
+      // The same for its writes that could not be proven. These are tied to
+      // no row, so only the DID's own go.
+      this.dropRepoUnprovenWritesStmt.run(did);
       return removed;
     });
     const removed = wipe.immediate();
@@ -840,9 +921,16 @@ export class Store {
   // the caller repeats it, yielding in between, until it returns 0.
 
   /** True when the index holds anything for this account: rows that are
-   *  served, or rows that are set aside. Account events arrive for every
+   *  served, rows that are set aside, or a write of its that could not be
+   *  proven and is still to be asked about. Account events arrive for every
    *  repo on the network; this is how the rest are ignored. */
   tracksRepo(did: string): boolean {
+    if (this.holdsRowsOf(did)) return true;
+    return this.hasUnprovenWriteStmt.get(did) !== undefined;
+  }
+
+  /** True when the index holds rows for this account, served or set aside. */
+  private holdsRowsOf(did: string): boolean {
     if (this.inactiveStatusStmt.get(did) !== undefined) return true;
     return this.hasServedRowStmt.get(did) !== undefined;
   }
@@ -954,10 +1042,11 @@ export class Store {
     // here. On every call, so a copy made by a delete that landed between
     // two batches does not outlive the last one.
     this.dropRepoHoldsStmt.run(did);
-    // So does what is remembered about deletes that could not be proven:
-    // the rows they are about are going, and if the account ever exists
-    // again its records are indexed like anyone's.
+    // So does what is remembered about deletes and writes that could not be
+    // proven: the rows are going, and if the account ever exists again its
+    // records are indexed like anyone's.
     this.dropRepoUnprovenStmt.run(did);
+    this.dropRepoUnprovenWritesStmt.run(did);
     // A proof fetched before now is of a repo this index has just dropped.
     this.markRepoRowsChanged(did);
     for (const table of ["records", "records_set_aside"] as const) {
@@ -1016,6 +1105,99 @@ export class Store {
       n: number;
     };
     return row.n;
+  }
+
+  // ---- writes that could not be proven --------------------------------------
+  //
+  // See unproven_writes in the schema. Added to and worked off by the same
+  // callers as the deletes above.
+
+  /** The index heard that `write.cid` was written at this path, and its
+   *  author's PDS did not prove it. Nothing is indexed. The hint is
+   *  remembered, so the proof can be asked for again, unless the index holds
+   *  no rows for the account ("unknown account") or already remembers as
+   *  many of its writes as it will ("full"). */
+  noteUnprovenWrite(write: RepoPath & { cid: string }): "noted" | "unknown account" | "full" {
+    const uri = `at://${write.did}/${write.collection}/${write.rkey}`;
+    // Something tried to write this row. A proof of what the path holds that
+    // was fetched before now may be older than that write, and must not be
+    // applied over it (see watchRow).
+    this.markRowChanged(uri);
+    const noted = this.noteUnprovenWriteStmt.run({
+      uri,
+      cid: write.cid,
+      did: write.did,
+      collection: write.collection,
+      rkey: write.rkey,
+      cap: UNPROVEN_WRITES_PER_REPO,
+    });
+    if (noted.changes > 0) return "noted";
+    return this.holdsRowsOf(write.did) ? "full" : "unknown account";
+  }
+
+  /** One page of the writes remembered for an account, in URI order. Pass
+   *  the last URI of the previous page as `after` ("" for the first). */
+  unprovenWrites(did: string, after = "", limit = 200): UnprovenWrite[] {
+    return this.db
+      .prepare(
+        `SELECT uri, cid, repo AS did, collection, rkey, asked FROM unproven_writes
+          WHERE repo = ? AND uri > ? ORDER BY uri LIMIT ?`,
+      )
+      .all(did, after, limit) as UnprovenWrite[];
+  }
+
+  /** What is remembered for one path right now, or null. A newer hint for
+   *  the path replaces the CID, so a caller that has been away reads it
+   *  again. */
+  unprovenWrite(uri: string): UnprovenWrite | null {
+    const row = this.db
+      .prepare(
+        `SELECT uri, cid, repo AS did, collection, rkey, asked FROM unproven_writes
+          WHERE uri = ?`,
+      )
+      .get(uri) as UnprovenWrite | undefined;
+    return row ?? null;
+  }
+
+  /** The proof for a remembered write was asked for again and still not
+   *  served. Returns how many times that has happened now, or 0 when the
+   *  path is no longer remembered. */
+  unprovenWriteAskedAgain(uri: string): number {
+    const row = this.db
+      .prepare(`UPDATE unproven_writes SET asked = asked + 1 WHERE uri = ? RETURNING asked`)
+      .get(uri) as { asked: number } | undefined;
+    return row?.asked ?? 0;
+  }
+
+  /** Stop remembering a write: it is indexed now, its repo holds something
+   *  else at that path, or asking again is not going to settle it. With
+   *  `cid`, only if that is still the CID remembered for the path. */
+  forgetUnprovenWrite(uri: string, cid?: string): void {
+    if (cid === undefined) this.forgetUnprovenWriteStmt.run(uri);
+    else this.db.prepare(`DELETE FROM unproven_writes WHERE uri = ? AND cid = ?`).run(uri, cid);
+  }
+
+  /** How many writes are remembered right now, across all accounts. */
+  unprovenWriteCount(): number {
+    const row = this.db.prepare(`SELECT COUNT(*) AS n FROM unproven_writes`).get() as {
+      n: number;
+    };
+    return row.n;
+  }
+
+  /** Every account with a remembered write, in DID order. A few at most:
+   *  one index seek per account, however many entries each has. */
+  unprovenWriteRepos(): string[] {
+    const next = this.db.prepare(
+      `SELECT repo FROM unproven_writes WHERE repo > ? ORDER BY repo LIMIT 1`,
+    );
+    const repos: string[] = [];
+    let row = next.get("") as { repo: string } | undefined;
+    while (row) {
+      repos.push(row.repo);
+      row = next.get(row.repo) as { repo: string } | undefined;
+    }
+    return repos;
   }
 
   /** Remember that this account's status has to be asked of its PDS. */

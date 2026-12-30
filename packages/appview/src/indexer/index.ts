@@ -15,6 +15,7 @@
 
 import type { Firehose, IndexedRecord, RecordDeletion } from "@cocore/sdk";
 import { Store } from "../store.ts";
+import type { UnprovenWrite } from "./jetstream-intake.ts";
 import { validateIngest } from "./validate-ingest.ts";
 
 // Re-export the relay wire transport so consumers (e.g. the
@@ -125,6 +126,35 @@ export class Indexer {
       return;
     }
     this.store.noteUnprovenDelete({ did: del.repo, collection: del.collection, rkey: del.rkey });
+  }
+
+  /** The index heard that a record was created or updated and could not
+   *  prove it: its author's PDS served no proof, or one that does not
+   *  verify, or could not be reached. Nothing is indexed, as nothing may be
+   *  without proof. The hint is remembered, so the proof is asked for again
+   *  when the account's PDS next says the account is active (see
+   *  account-status.ts): otherwise a record written just before its account
+   *  went inactive would never be indexed. Held to the same two checks as
+   *  `ingest` makes before it reads a record. */
+  noteUnprovenWrite(write: UnprovenWrite): void {
+    if (!isCocoreCollection(write.collection)) return;
+    if (write.uri !== `at://${write.repo}/${write.collection}/${write.rkey}`) {
+      console.error(
+        `indexer: ignored unproven write of ${write.uri}: uri does not match its repo and key`,
+      );
+      return;
+    }
+    const kept = this.store.noteUnprovenWrite({
+      did: write.repo,
+      collection: write.collection,
+      rkey: write.rkey,
+      cid: write.cid,
+    });
+    if (kept === "full") {
+      console.error(
+        `indexer: not remembering the unproven write of ${write.uri}: as many are remembered for its account as will be`,
+      );
+    }
   }
 
   /** Subscribe to a Firehose. The handlers are registered for every
