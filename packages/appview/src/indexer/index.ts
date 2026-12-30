@@ -57,6 +57,10 @@ export interface FirehoseEvent {
 export class Indexer {
   readonly store: Store;
   private unsubscribe: (() => void) | null = null;
+  /** Accounts already reported as having as many unproven writes remembered
+   *  as will be, so a run of them writes one line and not one each. Only an
+   *  account the index holds rows for can be in it. */
+  private fullOfUnprovenWrites = new Set<string>();
 
   constructor(store: Store) {
     this.store = store;
@@ -150,9 +154,12 @@ export class Indexer {
       rkey: write.rkey,
       cid: write.cid,
     });
-    if (kept === "full") {
+    if (kept === "noted") {
+      this.fullOfUnprovenWrites.delete(write.repo);
+    } else if (kept === "full" && !this.fullOfUnprovenWrites.has(write.repo)) {
+      this.fullOfUnprovenWrites.add(write.repo);
       console.error(
-        `indexer: not remembering the unproven write of ${write.uri}: as many are remembered for its account as will be`,
+        `indexer: not remembering the unproven write of ${write.uri}, or any more of ${write.repo}: as many are remembered for that account as will be`,
       );
     }
   }

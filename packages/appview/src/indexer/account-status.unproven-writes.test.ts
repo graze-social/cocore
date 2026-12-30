@@ -26,7 +26,7 @@ import {
 import { Firehose } from "@cocore/sdk";
 import { describe, expect, it, vi } from "vitest";
 
-import { Store } from "../store.ts";
+import { Store, UNPROVEN_WRITES_PER_REPO } from "../store.ts";
 import {
   AccountFollower,
   type AccountStatusDeps,
@@ -87,11 +87,11 @@ async function makeRepo() {
 
 type SignedRepo = Awaited<ReturnType<typeof makeRepo>>;
 
-const friend = (note: string) => ({
+const friend = (note: string, createdAt = "2026-12-01T00:00:00Z") => ({
   $type: FRIEND,
   subject: BOB,
   note,
-  createdAt: "2026-12-01T00:00:00Z",
+  createdAt,
 });
 
 const says = (did: string, status?: string): RepoStatusAnswer => ({
@@ -128,6 +128,8 @@ async function harness(repo: SignedRepo, opts: { retryDelaysMs?: number[] } = {}
     /** What becomes of a request for a record proof while the account is
      *  active. An inactive account's is always refused. */
     proofs: "served" as "served" | "refused" | "unreachable",
+    /** Record keys whose proof cannot be asked for, whatever `proofs` is. */
+    unreachableFor: new Set<string>(),
     /** Holds back the proofs the follower asks for, once set. */
     followerGate: undefined as Promise<void> | undefined,
   };
@@ -136,7 +138,9 @@ async function harness(repo: SignedRepo, opts: { retryDelaysMs?: number[] } = {}
     resolveIdentity: async () => ({ pds: PDS, signingKey: repo.signingKey }),
     fetchRecordProof: async (_pds, path) => {
       asked[who] += 1;
-      if (pds.proofs === "unreachable") throw new Error("getRecord 503 from pds.example.com");
+      if (pds.proofs === "unreachable" || pds.unreachableFor.has(path.rkey)) {
+        throw new Error("getRecord 503 from pds.example.com");
+      }
       if (pds.status !== undefined || pds.proofs === "refused") return null;
       // The PDS answers now. The answer may take its time to arrive.
       const car = await repo.proof(path);
@@ -193,6 +197,7 @@ async function harness(repo: SignedRepo, opts: { retryDelaysMs?: number[] } = {}
 
   return {
     store,
+    indexer,
     intake,
     follower,
     confirmer,
@@ -407,6 +412,106 @@ describe("a record written just before its account goes inactive", () => {
   });
 });
 
+describe("a write whose proof cannot be asked for, among others that can", () => {
+  it("does not keep the others from being indexed", async () => {
+    const { repo, h } = await withOneFriend({ retryDelaysMs: [60] });
+    for (const rkey of ["f2", "f3", "f4"]) await repo.put(FRIEND, rkey, friend(rkey));
+    h.pds.status = "deactivated";
+    for (const rkey of ["f2", "f3", "f4"]) await h.written(rkey);
+    await h.accountEvent();
+    expect(h.remembered()).toHaveLength(3);
+
+    // She is back. Her PDS cannot be asked about f2, the first one in line.
+    h.pds.status = undefined;
+    h.pds.unreachableFor.add("f2");
+    await h.accountEvent();
+
+    expect(h.served("f3")).toBe("f3");
+    expect(h.served("f4")).toBe("f4");
+    expect(h.served("f2")).toBeNull();
+    expect(h.remembered().map((w) => w.split(" ")[0])).toEqual(["f2"]);
+    expect(h.follower.getStats()).toMatchObject({ writesProven: 2, retried: 1, pending: 1 });
+
+    // The look is tried again for the one that is left.
+    h.pds.unreachableFor.clear();
+    await vi.waitFor(() => expect(h.served("f2")).toBe("f2"));
+    await h.follower.idle();
+    expect(h.follower.getStats()).toMatchObject({ writesProven: 3, pending: 0 });
+    await h.close();
+  });
+
+  it("stops asking once three requests in one pass have failed: the PDS is unwell", async () => {
+    const { repo, h } = await withOneFriend();
+    const rkeys = ["f2", "f3", "f4", "f5", "f6"];
+    for (const rkey of rkeys) await repo.put(FRIEND, rkey, friend(rkey));
+    h.pds.status = "deactivated";
+    for (const rkey of rkeys) await h.written(rkey);
+    await h.accountEvent();
+
+    h.pds.status = undefined;
+    h.pds.proofs = "unreachable";
+    await h.accountEvent();
+
+    expect(h.asked.follower).toBe(3);
+    expect(h.remembered()).toHaveLength(5);
+    // Her rows are served all the same.
+    expect(h.served("f1")).toBe("one");
+    await h.close();
+  });
+});
+
+describe("a remembered write the index does not take", () => {
+  it("is settled all the same when its proof is had and the row it would replace is newer", async () => {
+    const repo = await makeRepo();
+    await repo.put(FRIEND, "f1", friend("one", "2026-12-02T00:00:00Z"));
+    const h = await harness(repo);
+    await h.written("f1");
+
+    // The record is written again with an earlier date than the row has.
+    // The index does not apply such a write, proven or not.
+    await repo.put(FRIEND, "f1", friend("one, backdated", "2026-12-01T00:00:00Z"));
+    h.pds.status = "deactivated";
+    await h.written("f1");
+    await h.accountEvent();
+
+    h.pds.status = undefined;
+    await h.accountEvent();
+    expect(h.served("f1")).toBe("one");
+    // The proof was had, and the record went where any proven record goes.
+    // There is nothing left to ask.
+    expect(h.remembered()).toEqual([]);
+    expect(h.asked.follower).toBe(1);
+    await h.follower.sweep();
+    expect(h.asked.follower).toBe(1);
+    await h.close();
+  });
+
+  it("is still remembered, and not indexed, when the follower is stopped while the proof is on its way", async () => {
+    const { repo, h } = await withOneFriend();
+    for (const rkey of ["f2", "f3"]) await repo.put(FRIEND, rkey, friend(rkey));
+    h.pds.status = "deactivated";
+    for (const rkey of ["f2", "f3"]) await h.written(rkey);
+    await h.accountEvent();
+
+    const proof = gate();
+    h.pds.followerGate = proof.opened;
+    h.pds.status = undefined;
+    const back = h.accountEvent();
+    await vi.waitFor(() => expect(h.asked.follower).toBe(1));
+    const stopping = h.follower.stop();
+    proof.open();
+    await Promise.all([back, stopping]);
+
+    expect(h.served("f2")).toBeNull();
+    expect(h.remembered()).toHaveLength(2);
+    // The second one was not asked about at all.
+    expect(h.asked.follower).toBe(1);
+    // The look is still queued for the next start.
+    expect(h.store.pendingAccountChecks()).toEqual([ALICE]);
+    await h.close();
+  });
+});
+
 describe("a remembered write whose repo has moved on", () => {
   it("is forgotten when the record was replaced, and the replacement arrives as any write does", async () => {
     const { repo, h } = await withOneFriend();
@@ -576,6 +681,62 @@ describe("what is remembered about a write", () => {
     await h.accountEvent();
 
     expect(h.served("f2")).toBe("two");
+    await h.close();
+  });
+
+  it("does not include a hint for a collection that is not indexed, or one whose address does not add up", async () => {
+    const { h } = await withOneFriend();
+    const write = {
+      uri: uriOf("f2"),
+      cid: "bafyfake",
+      collection: FRIEND,
+      repo: ALICE,
+      rkey: "f2",
+    };
+
+    h.indexer.noteUnprovenWrite({
+      ...write,
+      uri: `at://${ALICE}/app.bsky.feed.post/p1`,
+      collection: "app.bsky.feed.post",
+      rkey: "p1",
+    });
+    // Said to be at one address, and to be another record of hers.
+    h.indexer.noteUnprovenWrite({ ...write, uri: uriOf("f9") });
+    expect(h.store.unprovenWriteCount()).toBe(0);
+
+    h.indexer.noteUnprovenWrite(write);
+    expect(h.remembered()).toEqual(["f2 bafyfake"]);
+    await h.close();
+  });
+
+  it("says once when an account has as many remembered as will be, and again after there was room", async () => {
+    const { h } = await withOneFriend();
+    const errors = vi.mocked(console.error);
+    const said = () =>
+      errors.mock.calls.filter((call) =>
+        String(call[0]).includes("not remembering the unproven write"),
+      ).length;
+    const hear = (rkey: string) =>
+      h.indexer.noteUnprovenWrite({
+        uri: uriOf(rkey),
+        cid: "bafyfake",
+        collection: FRIEND,
+        repo: ALICE,
+        rkey,
+      });
+    for (let i = 0; i < UNPROVEN_WRITES_PER_REPO; i += 1) hear(`w${i}`);
+    const before = said();
+
+    hear("over-1");
+    hear("over-2");
+    expect(said() - before).toBe(1);
+    expect(h.store.unprovenWriteCount()).toBe(UNPROVEN_WRITES_PER_REPO);
+
+    // One is settled, so the next is taken; the one after that is said.
+    h.store.forgetUnprovenWrite(uriOf("w0"));
+    hear("over-3");
+    hear("over-4");
+    expect(said() - before).toBe(2);
     await h.close();
   });
 

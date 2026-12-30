@@ -103,6 +103,13 @@ the rest, because nothing has proved it gone. The delete stays remembered,
 and the next look at the account asks again. A look that could not ask is
 not counted towards the three.
 
+A request that fails for one remembered delete does not hold up the others:
+the look goes on to the rest and removes what the repo proves gone, so those
+rows do not come back with the account. Once three requests have failed in
+one look it stops asking, because a PDS that fails that often is unwell or
+limiting requests. A delete whose request fails on every look stays
+remembered, and is asked about each time.
+
 This also covers an account that never went inactive: a delete whose proof
 its PDS refused during an outage is asked about again by the next sweep,
 where it used to stay in the index for good.
@@ -139,11 +146,14 @@ that account:
 A record proven this way goes where one the intake proves goes: to the index
 and to everything else that acts on a newly indexed record, so a receipt is
 attempted for settlement like any other. The second row is a record that was
-replaced or deleted since. That change had a hint of its own, which was
-proven or is remembered in its turn.
+replaced or deleted since; that change has a hint of its own.
 
 A write is asked about after the account's set-aside rows are served again,
 and never holds them back: a record that is only late keeps nothing waiting.
+As with deletes, a request that fails for one write does not hold up the
+others, a look stops asking once three have failed, and a look that could not
+ask is not counted towards the three.
+
 An account with a write still to be proven is asked about every six hours,
 with the set-aside accounts, as well as on an account event and on the sweep.
 So this also covers an account that never went inactive: a write whose proof
@@ -152,10 +162,11 @@ to be lost.
 
 There is no row to tie such a hint to, so the list is bounded another way. A
 hint is kept only for an account the index already holds rows for, and for
-at most 1,000 records of one account; past that a line is logged and the hint
-is dropped, as every such hint was before. A remembered write is forgotten
-when a write or a delete at its address is proven by anything, and when the
-account's rows are removed after the grace period or wiped.
+at most 1,000 records of one account. Past that the hint is dropped, as every
+such hint was before, and a line says so once for the account. A remembered
+write is forgotten when a write or a delete at its address is proven by
+anything, and when the account's rows are removed after the grace period or
+wiped.
 
 ### What the exchange still reads after a delete
 

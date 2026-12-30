@@ -150,6 +150,8 @@ async function harness(repo: SignedRepo, opts: HarnessOpts = {}) {
      *  is a PDS that answers a missing record with an error where the
      *  reference PDS serves a proof of absence. */
     proofs: "served" as "served" | "refused" | "refused if absent" | "unreachable",
+    /** Record keys whose proof cannot be asked for, whatever `proofs` is. */
+    unreachableFor: new Set<string>(),
     /** The key its DID document names. */
     signingKey: repo.signingKey,
     /** Holds back the proofs the follower asks for, once set. */
@@ -162,7 +164,9 @@ async function harness(repo: SignedRepo, opts: HarnessOpts = {}) {
     resolveIdentity: async () => ({ pds: PDS, signingKey: pds.signingKey }),
     fetchRecordProof: async (_pds, path) => {
       asked[who] += 1;
-      if (pds.proofs === "unreachable") throw new Error("getRecord 503 from pds.example.com");
+      if (pds.proofs === "unreachable" || pds.unreachableFor.has(path.rkey)) {
+        throw new Error("getRecord 503 from pds.example.com");
+      }
       if (pds.status !== undefined || pds.proofs === "refused") return null;
       if (pds.proofs === "refused if absent" && !(await repo.cidAt(path.collection, path.rkey))) {
         return null;
@@ -489,6 +493,85 @@ describe("a record deleted just before its account goes inactive", () => {
     ).toEqual(kept);
     expect(h.store.unprovenDeleteCount()).toBe(0);
     expect(h.follower.getStats()).toMatchObject({ deletesProven: gone.length });
+    await h.close();
+  });
+});
+
+// One remembered delete whose proof cannot be asked for. The others are not
+// kept waiting behind it: a record whose proof keeps failing would otherwise
+// keep every later delete of that account from ever being proven, and those
+// rows would come back with the account.
+describe("a delete whose proof cannot be asked for, among others that can", () => {
+  it("does not bring the other deleted records back when the account's rows return without it", async () => {
+    const { repo, h } = await withFriends(4);
+    for (const rkey of ["f1", "f2", "f3"]) await repo.remove(FRIEND, rkey);
+    h.pds.status = "deactivated";
+    for (const rkey of ["f1", "f2", "f3"]) await h.deleted(rkey);
+    await h.accountEvent();
+    expect(h.remembered()).toHaveLength(3);
+
+    // She is back. Her PDS proves f2 and f3 gone and cannot be asked about
+    // f1, the first one in line. This look has no retries, so her rows are
+    // served again without that answer.
+    h.pds.status = undefined;
+    h.pds.unreachableFor.add("f1");
+    await h.accountEvent();
+
+    expect(h.asked.follower).toBe(3);
+    expect(h.store.inactiveStatus(ALICE)).toBeNull();
+    expect(h.store.get(uriOf("f4"))).not.toBeNull();
+    // The two that were proven gone stay gone.
+    expect(h.store.getEvenIfSetAside(uriOf("f2"))).toBeNull();
+    expect(h.store.getEvenIfSetAside(uriOf("f3"))).toBeNull();
+    // The one with no answer is served, as nothing proves it gone, and is
+    // still asked about.
+    expect(h.store.get(uriOf("f1"))).not.toBeNull();
+    expect(h.remembered()).toEqual([uriOf("f1")]);
+    expect(h.follower.getStats()).toMatchObject({ deletesProven: 2, restored: 1 });
+
+    h.pds.unreachableFor.clear();
+    await h.follower.sweep();
+    expect(h.store.get(uriOf("f1"))).toBeNull();
+    expect(h.remembered()).toEqual([]);
+    await h.close();
+  });
+
+  it("removes the others while the account's rows still wait for the one", async () => {
+    const { repo, h } = await withFriends(3, { retryDelaysMs: [60_000] });
+    for (const rkey of ["f1", "f2"]) await repo.remove(FRIEND, rkey);
+    h.pds.status = "deactivated";
+    for (const rkey of ["f1", "f2"]) await h.deleted(rkey);
+    await h.accountEvent();
+
+    h.pds.status = undefined;
+    h.pds.unreachableFor.add("f1");
+    await h.accountEvent();
+
+    // Held back for f1, with a retry to come.
+    expect(h.store.inactiveStatus(ALICE)).toBe("returning");
+    expect(h.store.get(uriOf("f3"))).toBeNull();
+    expect(h.follower.getStats()).toMatchObject({ retried: 1, deletesProven: 1 });
+    expect(h.store.getEvenIfSetAside(uriOf("f2"))).toBeNull();
+    expect(h.remembered()).toEqual([uriOf("f1")]);
+    await h.close();
+  });
+
+  it("stops asking once three requests in one pass have failed: the PDS is unwell", async () => {
+    const { repo, h } = await withFriends(6);
+    for (const rkey of ["f1", "f2", "f3", "f4", "f5"]) await repo.remove(FRIEND, rkey);
+    h.pds.status = "deactivated";
+    for (const rkey of ["f1", "f2", "f3", "f4", "f5"]) await h.deleted(rkey);
+    await h.accountEvent();
+
+    h.pds.status = undefined;
+    h.pds.proofs = "unreachable";
+    await h.accountEvent();
+
+    expect(h.asked.follower).toBe(3);
+    expect(h.remembered()).toHaveLength(5);
+    expect(h.lines.join("\n")).toContain(
+      "3 proof requests failed, the first with: getRecord 503 from pds.example.com",
+    );
     await h.close();
   });
 });

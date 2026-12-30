@@ -865,38 +865,33 @@ describe("JetstreamIntake", () => {
   });
 
   it("passes on only the newest hint for a record when an older one is answered late", async () => {
-    const h = await harness({ retryDelaysMs: [20] });
-    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
-    try {
-      const first = h.hint.cid;
-      // The first write cannot be asked about, and waits on a retry.
-      h.deps.fetchRecordProof = async () => {
-        throw new Error("getRecord 503");
-      };
-      h.push(commitFrame(h.hint, T0 + 100));
-      await h.intake.idle();
-      expect(h.intake.getStats()).toMatchObject({ retried: 1 });
+    const h = await harness();
+    const first = h.hint.cid;
+    // The PDS serves no proof of anything. Its answer about the first write
+    // is held back until a second write of the same record has been heard.
+    const answer = gate();
+    let calls = 0;
+    h.deps.fetchRecordProof = async () => {
+      calls += 1;
+      if (calls === 1) await answer.opened;
+      return null;
+    };
+    h.push(commitFrame(h.hint, T0 + 100));
+    await waitFor(() => calls === 1);
 
-      // The record is written again, and the PDS serves no proof of that
-      // one: it is the newest thing known about the path, and is passed on.
-      await h.repo.update("r1", { ...h.repo.body, model: "changed" });
-      const second = await h.repo.cidOf("r1");
-      h.deps.fetchRecordProof = async () => null;
-      h.push(commitFrame({ ...h.hint, cid: second }, T0 + 200, "update"));
-      await h.intake.idle();
-      expect(h.unprovenWrites.map((w) => w.cid)).toEqual([second]);
+    await h.repo.update("r1", { ...h.repo.body, model: "changed" });
+    const second = await h.repo.cidOf("r1");
+    h.push(commitFrame({ ...h.hint, cid: second }, T0 + 200, "update"));
+    answer.open();
+    await h.intake.idle();
 
-      // The first one's retry ends the same way. It is not passed on over
-      // the newer one: asked about later, its CID would be found replaced,
-      // and the write that replaced it would have been forgotten for it.
-      await waitFor(() => h.intake.getStats().superseded === 2);
-      await h.intake.idle();
-      expect(h.intake.getStats()).toMatchObject({ pending: 0 });
-      expect(h.unprovenWrites.map((w) => w.cid)).toEqual([second]);
-      expect(first).not.toBe(second);
-    } finally {
-      logged.mockRestore();
-    }
+    // Both ended with nothing proven. Only the second is passed on: it is
+    // the newest thing known about the path. Asked about later, the first
+    // one's CID would be found replaced, and had it been passed on last the
+    // write that replaced it would have been forgotten for it.
+    expect(h.intake.getStats()).toMatchObject({ superseded: 2, pending: 0 });
+    expect(first).not.toBe(second);
+    expect(h.unprovenWrites.map((w) => w.cid)).toEqual([second]);
     await h.intake.stop();
   });
 

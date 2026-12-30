@@ -169,6 +169,21 @@ const SWEEP_FINISHED_KEY = "account_sweep_finished_ms";
  *  stays, or the write is forgotten and is not indexed, which is what
  *  happened to every one of them before they were remembered. */
 const UNPROVEN_ASKS = 3;
+
+/** How many proof requests may fail in one pass over an account's remembered
+ *  deletes, or its remembered writes, before the pass stops asking. One that
+ *  fails is passed over, so the ones after it do not wait behind it. A few
+ *  failing in one pass is a PDS that is unwell or is limiting requests, and
+ *  the rest would only fail one by one. */
+const UNANSWERED_PER_PASS = 3;
+
+/** The error a pass ends with when some of its proof requests failed. */
+function unansweredProofs(failed: unknown[]): Error {
+  const first = failed[0];
+  const message = first instanceof Error ? first.message : String(first);
+  if (failed.length === 1) return first instanceof Error ? first : new Error(message);
+  return new Error(`${failed.length} proof requests failed, the first with: ${message}`);
+}
 /** A proof is the repo as it was when the PDS answered. If the row was
  *  written, removed or reported deleted again while the answer was on its
  *  way, the answer is asked for afresh, this many times at most per look. */
@@ -953,19 +968,43 @@ export class AccountFollower {
 
   /** Ask again about every delete remembered for this account. Called when
    *  its PDS has just said the account is active. Throws when the DID
-   *  document or the PDS cannot be asked right now; what was settled before
-   *  that stays settled, and the caller decides what becomes of the look. */
-  private async settleDeletes(did: string): Promise<void> {
+   *  document or the PDS could not be asked for one of them; what was
+   *  settled stays settled, and the caller decides what becomes of the
+   *  look. */
+  private settleDeletes(did: string): Promise<void> {
+    return this.settleEach(
+      (after) => this.store.unprovenDeletes(did, after),
+      (note) => this.settleDelete(note),
+    );
+  }
+
+  /** One pass over what is remembered for an account, a page at a time. A
+   *  proof request that cannot be made is passed over and the pass goes on:
+   *  otherwise one record whose proof keeps failing would keep every one
+   *  after it from ever being asked about. The pass ends early once
+   *  `UNANSWERED_PER_PASS` requests have failed. Throws at the end if any
+   *  did. */
+  private async settleEach<T extends { uri: string }>(
+    page: (after: string) => T[],
+    settle: (note: T) => Promise<void>,
+  ): Promise<void> {
+    const failed: unknown[] = [];
     let after = "";
     for (;;) {
-      const page = this.store.unprovenDeletes(did, after);
-      if (page.length === 0) return;
-      for (const note of page) {
+      const notes = page(after);
+      if (notes.length === 0) break;
+      for (const note of notes) {
         if (this.stopped) return;
-        await this.settleDelete(note);
+        try {
+          await settle(note);
+        } catch (err) {
+          failed.push(err);
+          if (failed.length >= UNANSWERED_PER_PASS) throw unansweredProofs(failed);
+        }
         after = note.uri;
       }
     }
+    if (failed.length > 0) throw unansweredProofs(failed);
   }
 
   /** One remembered delete. The row is removed on a signed proof that the
@@ -1022,21 +1061,15 @@ export class AccountFollower {
 
   /** Ask again about every write remembered for this account. Called when
    *  its PDS has just said the account is active and its rows are served.
-   *  Throws when the DID document or the PDS cannot be asked right now; what
-   *  was settled before that stays settled, and the look is tried again. */
+   *  Throws when the DID document or the PDS could not be asked for one of
+   *  them; what was settled stays settled, and the look is tried again. */
   private async settleWrites(did: string): Promise<void> {
     const out = this.out;
     if (!out) return;
-    let after = "";
-    for (;;) {
-      const page = this.store.unprovenWrites(did, after);
-      if (page.length === 0) return;
-      for (const note of page) {
-        if (this.stopped) return;
-        await this.settleWrite(note.uri, out);
-        after = note.uri;
-      }
-    }
+    await this.settleEach(
+      (after) => this.store.unprovenWrites(did, after),
+      (note) => this.settleWrite(note.uri, out),
+    );
   }
 
   /** One remembered write. The record is indexed on a signed proof that its
