@@ -280,6 +280,9 @@ CREATE TABLE IF NOT EXISTS cursor (
 -- A requester's job or payment authorization that was deleted from the repo
 -- while the authorization could still be charged. Nothing reads this table
 -- but getHeldForSettlement: no list, page or lookup serves a row from it.
+-- A copy is kept the same way when the deleted row was set aside (see
+-- records_set_aside), and an account's copies go with its rows when those
+-- are removed for good.
 CREATE TABLE IF NOT EXISTS settlement_holds (
   uri TEXT PRIMARY KEY,
   cid TEXT NOT NULL,
@@ -628,9 +631,12 @@ export class Store {
       const ref = (body as { paymentAuthorization?: { uri?: unknown } } | null)
         ?.paymentAuthorization;
       const authUri = typeof ref?.uri === "string" ? ref.uri : null;
+      // The authorization is served, or set aside with its account, or was
+      // deleted itself and is held.
       const auth = authUri
-        ? ((this.getStmt.get(authUri) as StoredRow | undefined) ??
-          (this.heldStmt.get(authUri, nowMs) as StoredRow | undefined))
+        ? ((this.getStmt.get(authUri) ??
+            this.getSetAsideStmt.get(authUri) ??
+            this.heldStmt.get(authUri, nowMs)) as StoredRow | undefined)
         : undefined;
       expiry = auth ? expiresAtMs(parseBody(auth.body)) : null;
     }
@@ -678,6 +684,22 @@ export class Store {
     const set = this.rowWatches.get(uri);
     if (!set) return;
     for (const watch of set) watch.changed = true;
+  }
+
+  /** The same for every watched row of one repo. Only as many entries as
+   *  there are proofs in flight, so walking them all costs nothing.
+   *
+   *  Setting an account's rows aside and bringing them back do NOT call
+   *  this, on purpose. Neither changes what the repo holds, and a proof that
+   *  lands afterwards goes where it should without help: `upsert` and
+   *  `delete` pick the table from the account's standing at the moment they
+   *  run, not from anything read earlier. */
+  private markRepoRowsChanged(did: string): void {
+    const prefix = `at://${did}/`;
+    for (const [uri, set] of this.rowWatches) {
+      if (!uri.startsWith(prefix)) continue;
+      for (const watch of set) watch.changed = true;
+    }
   }
 
   /** Hard-delete every row tied to a single DID. "Tied" means:
@@ -840,6 +862,13 @@ export class Store {
    *  still exists at that provider's PDS, so it stays. Returns how many
    *  rows were deleted. */
   purgeRepoRows(did: string, limit: number): number {
+    // The copies kept for the exchange go as well: the account's rows were
+    // readable for settlement for the whole grace period, and that ends
+    // here. On every call, so a copy made by a delete that landed between
+    // two batches does not outlive the last one.
+    this.dropRepoHoldsStmt.run(did);
+    // A proof fetched before now is of a repo this index has just dropped.
+    this.markRepoRowsChanged(did);
     for (const table of ["records", "records_set_aside"] as const) {
       const r = this.db
         .prepare(

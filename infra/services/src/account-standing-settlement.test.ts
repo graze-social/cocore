@@ -158,6 +158,7 @@ function settlement(store: Store, opts: { reconcileBatchSize?: number } = {}) {
   };
   const resolveRecord = makePdsBackedResolver({
     store: settlementResolverStore(store),
+    held: (uri) => store.getHeldForSettlement(uri),
     resolveOverPds,
     log: () => {},
   });
@@ -204,6 +205,63 @@ describe("a requester whose account goes inactive after dispatching", () => {
     expect(s.pdsAsked).toEqual([]);
     // And reading them for settlement did not start serving them.
     expect(store.get(receipt.body.job.uri)).toBeNull();
+    store.db.close();
+  });
+
+  // A job its author deleted is kept for the exchange apart from the index
+  // (`Store.getHeldForSettlement`). The two ways a requester's records can
+  // leave the index meet here: one record held, the other set aside.
+  it.each([
+    ["deleted the job and then went inactive", "delete-first"],
+    ["went inactive and the job was deleted after that", "inactive-first"],
+  ] as const)("is still settled against when it %s", async (_what, order) => {
+    const store = new Store(dbPath());
+    const receipt = dispatch(store, "1");
+    const jobUri = receipt.body.job.uri;
+    const acct = accounts(store);
+    if (order === "delete-first") expect(store.delete(jobUri)).toBe(true);
+    await acct.says(REQUESTER, inactive(REQUESTER, "deactivated"));
+    if (order === "inactive-first") expect(store.delete(jobUri)).toBe(true);
+    // The job is in neither record table; its authorization is set aside.
+    expect(store.getEvenIfSetAside(jobUri)).toBeNull();
+    const authUri = `at://${REQUESTER}/${AUTH}/a1`;
+    expect(store.get(authUri)).toBeNull();
+    expect(store.getEvenIfSetAside(authUri)).not.toBeNull();
+
+    const s = settlement(store);
+    store.upsert(receipt);
+    const outcome = await s.pipeline.processReceipt(receipt);
+
+    expect(outcome.kind).toBe("settled");
+    expect(s.pdsAsked).toEqual([]);
+    // Settling served nothing of the requester's.
+    expect(store.listByCollection(JOB, 10)).toEqual([]);
+    expect(store.listByCollection(AUTH, 10)).toEqual([]);
+    store.db.close();
+  });
+
+  it("cannot be settled against through a held copy once a deleted account's rows are removed", async () => {
+    const store = new Store(dbPath());
+    const receipt = dispatch(store, "1");
+    const jobUri = receipt.body.job.uri;
+    let t = Date.UTC(2026, 11, 1);
+    const acct = accounts(store, () => t);
+    await acct.says(REQUESTER, repoNotFound);
+    // A delete of the job is applied while the rows wait out the grace
+    // period, so a copy of it is held.
+    expect(store.delete(jobUri)).toBe(true);
+    expect(store.getHeldForSettlement(jobUri)).not.toBeNull();
+
+    t += 7 * DAY;
+    await acct.recheck();
+    expect(store.tracksRepo(REQUESTER)).toBe(false);
+
+    // The grace period is what bounds settlement against a deleted account.
+    // A held copy does not extend it.
+    const s = settlement(store);
+    store.upsert(receipt);
+    const outcome = await s.pipeline.processReceipt(receipt);
+    expect(outcome).toEqual({ kind: "resolve-failed", missing: jobUri });
     store.db.close();
   });
 

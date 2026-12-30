@@ -76,6 +76,12 @@ authorization's `expiresAt` and never longer than seven days, so a receipt
 for work already under way can still settle. The copy is dropped if the
 record is written again, and when the account's data is wiped.
 
+A record that is deleted while its account's rows are set aside (see
+"Accounts") is treated the same way: it is removed from the set-aside rows,
+so it does not come back with the account, and a job or payment
+authorization is kept for the exchange as above. The copies of a deleted
+account go when its rows do, at the end of the grace period.
+
 ## Settings
 
 | Variable                           | Meaning                                                                                                              |
@@ -138,8 +144,8 @@ the grace period is over. The time of the last such look is stored, and a
 process looks one minute after boot whether one is due, so an AppView that
 is redeployed every few hours still gets to it.
 
-The accounts the service itself writes as (the exchange's and the
-treasury's) are exempt. Whatever a PDS says about them, their rows stay
+The accounts the service itself writes as (the exchange's, the treasury's
+and the autoresponder's provider account) are exempt. Whatever a PDS says about them, their rows stay
 served, and the answer is logged as a line that starts `accounts: ALARM`
 and counted in `accounts.ownAccountAlarms`. With the exchange's settlements
 hidden, no receipt would verify as settled.
@@ -172,7 +178,14 @@ resolver, and nothing else, also reads rows that are set aside: a provider
 is paid for work it did even when the requester deactivated, was taken down
 or deleted the account right after dispatching. Once a deleted requester's
 rows are removed after the grace period, a receipt of theirs that has not
-settled by then never does.
+settled by then never does: the copies kept after a delete (see "What the
+exchange still reads after a delete") are removed with the rows, so they do
+not stretch that limit.
+
+The write routes meet this too. A write they prove for an account whose rows
+are set aside joins those rows and is served when the account is. A proof
+that was still on its way when a deleted account's rows were removed is not
+applied.
 
 A provider's own receipts are set aside with it, so they are not attempted
 while it is inactive. They come back with the `indexed_at` they had, which

@@ -1922,4 +1922,70 @@ describe("an account event from Jetstream", () => {
     await h.intake.stop();
     store.db.close();
   });
+
+  it("an account event that arrives while a record hint is in hand is passed on at once and leaves that hint alone", async () => {
+    // The intake works record hints through one queue, and remembers which
+    // hint is the newest for a URI. An account event is not a hint: it must
+    // not wait in that queue, and must not count as something newer.
+    const keypair = await Secp256k1Keypair.create();
+    const storage = new MemoryBlockstore();
+    const repo = await Repo.create(storage, ALICE, keypair, [
+      {
+        action: WriteOpAction.Create,
+        collection: PROFILE,
+        rkey: "self",
+        record: { $type: PROFILE, displayName: "Alice" },
+      },
+    ]);
+    const cid = (await repo.data.get(`${PROFILE}/self`))?.toString();
+    let fetches = 0;
+    let release = () => {};
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const intakeDeps: IntakeDeps = {
+      resolveIdentity: async () => ({ pds: PDS, signingKey: keypair.did() }),
+      fetchRecordProof: async (_pds, hint) => {
+        fetches += 1;
+        const parts: Uint8Array[] = [];
+        const paths = [{ collection: hint.collection, rkey: hint.rkey }];
+        for await (const chunk of getRecords(storage, repo.cid, paths)) parts.push(chunk);
+        await released;
+        return Buffer.concat(parts);
+      },
+    };
+    const recordFrame = (timeUs: number) =>
+      JSON.stringify({
+        did: ALICE,
+        time_us: timeUs,
+        kind: "commit",
+        commit: { rev: "3k", operation: "create", collection: PROFILE, rkey: "self", cid },
+      });
+    const store = newStore();
+    // Something of ALICE's is indexed already, so her account is followed.
+    put(store, ALICE, RECEIPT, "r1");
+    const pds = fakePds();
+    const h = await jetstreamHarness(store, pds.deps, { intakeDeps });
+    const self = `at://${ALICE}/${PROFILE}/self`;
+
+    h.send(recordFrame(T0 + 1));
+    await vi.waitFor(() => expect(fetches).toBe(1));
+    // The hint's proof is still on its way when the account event arrives.
+    h.send(jetstreamAccountFrame(ALICE, true, undefined, T0 + 2));
+    await h.follower.idle();
+    expect(pds.asked).toEqual([ALICE]);
+    expect(store.get(self)).toBeNull();
+
+    release();
+    await h.intake.idle();
+    expect(store.get(self)?.cid).toBe(cid);
+    // The hint settled as the newest for its URI: a replay of it is known,
+    // and is not fetched again.
+    h.send(recordFrame(T0 + 1));
+    await h.intake.idle();
+    expect(fetches).toBe(1);
+    expect(h.intake.getStats()).toMatchObject({ hints: 1, verified: 1 });
+    await h.intake.stop();
+    store.db.close();
+  });
 });
