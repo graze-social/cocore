@@ -461,6 +461,15 @@ async function waitFor(cond: () => boolean, ms = 3_000): Promise<void> {
   }
 }
 
+/** A promise and the function that resolves it. */
+function gate(): { opened: Promise<void>; open: () => void } {
+  let open = () => {};
+  const opened = new Promise<void>((resolve) => {
+    open = resolve;
+  });
+  return { opened, open };
+}
+
 function commitFrame(hint: RecordHint, timeUs: number, operation = "create"): string {
   return JSON.stringify({
     did: hint.did,
@@ -787,6 +796,127 @@ describe("JetstreamIntake", () => {
     failing = false;
     await waitFor(() => h.deleted.length === 1);
     expect(h.intake.getStats()).toMatchObject({ pending: 0, deleted: 1, cursorUs: T0 + 900 });
+    await h.intake.stop();
+  });
+
+  // A hint's answer is the repo at the moment its PDS was asked. The next
+  // three tests are about answers that arrive, or are remembered, out of
+  // step with the events they belong to.
+
+  it("acts on a delete after an earlier delete of the same record settled late", async () => {
+    // Delete, write back, delete again. The first delete's PDS call fails and
+    // it waits on a retry; by the time it is answered the record is back, so
+    // it removes nothing. It must not be remembered as "this delete was
+    // handled": the second delete carries the same key and is a real one.
+    const h = await harness({ retryDelaysMs: [200] });
+    await h.repo.remove("r1");
+    let failing = true;
+    const real = h.deps.fetchRecordProof;
+    h.deps.fetchRecordProof = async (pds, path) => {
+      if (failing) throw new Error("getRecord 503");
+      return real(pds, path);
+    };
+    h.push(commitFrame(h.hint, T0 + 100, "delete"));
+    await h.intake.idle();
+    expect(h.intake.getStats()).toMatchObject({ retried: 1, pending: 1 });
+
+    // Written back and indexed while the first delete still waits.
+    failing = false;
+    await h.repo.create("r1", h.repo.body);
+    h.push(commitFrame(h.hint, T0 + 200));
+    await h.intake.idle();
+    expect(h.dispatched).toHaveLength(1);
+    expect(h.intake.getStats().pending).toBe(1);
+
+    // The first delete's retry: the repo holds the record, nothing to remove.
+    await waitFor(() => h.intake.getStats().pending === 0);
+    expect(h.deleted).toHaveLength(0);
+
+    await h.repo.remove("r1");
+    h.push(commitFrame(h.hint, T0 + 300, "delete"));
+    await h.intake.idle();
+
+    expect(h.deleted).toEqual([DELETION]);
+    await h.intake.stop();
+  });
+
+  it("acts on a delete that arrives while an earlier delete of the same record is being verified", async () => {
+    const h = await harness();
+    const real = h.deps.fetchRecordProof;
+    const asked = gate();
+    const answer = gate();
+    let calls = 0;
+    h.deps.fetchRecordProof = async (pds, path) => {
+      calls += 1;
+      if (calls > 1) return real(pds, path);
+      // The PDS reads the repo now; its answer is slow to arrive.
+      const proof = await real(pds, path);
+      asked.open();
+      await answer.opened;
+      return proof;
+    };
+
+    // Deleted and written back before the delete's hint is looked at, so the
+    // answer to it says the record is there.
+    await h.repo.remove("r1");
+    await h.repo.create("r1", h.repo.body);
+    h.push(commitFrame(h.hint, T0 + 100, "delete"));
+    await asked.opened;
+    h.push(commitFrame(h.hint, T0 + 200));
+    // Deleted again while that answer is still on its way. Same record, same
+    // key as the hint in hand: not a replay of it.
+    await h.repo.remove("r1");
+    h.push(commitFrame(h.hint, T0 + 300, "delete"));
+    answer.open();
+
+    await waitFor(() => h.intake.getStats().pending === 0);
+    expect(h.deleted).toEqual([DELETION]);
+    expect(h.dispatched).toHaveLength(0);
+    await h.intake.stop();
+    expect(h.cursors.at(-1)).toBe(T0 + 300);
+  });
+
+  it("finishes a retry before it verifies a newer hint for the same record", async () => {
+    // The delete's retry holds a proof that the record is gone. The record is
+    // then written back. If the write's hint were verified alongside the
+    // retry, the retry's older answer could land last and remove a record
+    // its repo holds, with no later event to put it back.
+    const h = await harness({ retryDelaysMs: [20] });
+    const order: string[] = [];
+    h.out.on(null, async () => {
+      order.push("indexed");
+    });
+    h.out.onDelete(null, async () => {
+      order.push("removed");
+    });
+    await h.repo.remove("r1");
+    const real = h.deps.fetchRecordProof;
+    const retryAsked = gate();
+    const retryAnswer = gate();
+    let calls = 0;
+    h.deps.fetchRecordProof = async (pds, path) => {
+      calls += 1;
+      if (calls === 1) throw new Error("getRecord 503");
+      if (calls > 2) return real(pds, path);
+      const proof = await real(pds, path);
+      retryAsked.open();
+      await retryAnswer.opened;
+      return proof;
+    };
+
+    h.push(commitFrame(h.hint, T0 + 100, "delete"));
+    await retryAsked.opened;
+    await h.repo.create("r1", h.repo.body);
+    h.push(commitFrame(h.hint, T0 + 200));
+    // Every chance for the write's hint to run, if it were going to.
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(calls).toBe(2);
+    expect(order).toEqual([]);
+
+    retryAnswer.open();
+    await waitFor(() => h.intake.getStats().pending === 0);
+    // The index ends on what the repo holds.
+    expect(order).toEqual(["removed", "indexed"]);
     await h.intake.stop();
   });
 

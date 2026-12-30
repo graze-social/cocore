@@ -33,6 +33,7 @@ import {
   IntakeCompare,
   JetstreamIntake,
   RelayFirehose,
+  defaultIntakeDeps,
 } from "@cocore/appview/indexer";
 import { Store } from "@cocore/appview/store";
 import { buildAppviewSplit } from "@cocore/appview/api";
@@ -655,9 +656,12 @@ async function main() {
     // resolve-record.ts. It reads through `settlementResolverStore`, which
     // also sees the rows of an account that went inactive at its PDS after
     // the work was done: its PDS refuses those records, and without them the
-    // provider would never be paid.
+    // provider would never be paid. `held` is the same for a job or payment
+    // authorization its author deleted: the copy that is kept until the
+    // authorization expires.
     resolveRecord: makePdsBackedResolver({
       store: settlementResolverStore(store),
+      held: (uri) => store.getHeldForSettlement(uri),
       runtime,
       log: (l) => console.error(l),
     }),
@@ -891,8 +895,10 @@ async function main() {
     accountStore,
     appviewDid: APPVIEW_DID,
     // The bridge runs in this same process; `/api/agent/status` reads the
-    // ledger through it. PDS writes update `store` directly.
+    // ledger through it. PDS writes update `store` directly, once the
+    // written repo proves the write (`repoProof`).
     bridgeUrl: BRIDGE_URL,
+    repoProof: defaultIntakeDeps({ cacheIdentity: true }),
     internalSecret: Option.isSome(INTERNAL_SECRET)
       ? Redacted.value(INTERNAL_SECRET.value)
       : undefined,

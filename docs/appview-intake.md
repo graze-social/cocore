@@ -47,8 +47,34 @@ an error instead of a proof), the row is left in place and the hint is counted
 as `unproven`.
 
 Records written or deleted through the AppView's own write routes
-(`/api/pds/*`) do not wait for either transport: the route updates the index
-before it answers.
+(`/api/pds/*`) do not wait for either transport, and are held to the same
+rule. Once the PDS has accepted the write, the route asks the caller's repo
+for the proof the Jetstream intake uses and brings the index in line with it.
+A create or update is indexed when the signed commit holds the reported CID
+at the written path, and what is indexed is the record in that proof. A
+delete removes the row when the signed commit shows nothing at that path. The
+address of the row is always the caller's DID, the collection that was
+written and the record key; a PDS's answer alone changes nothing in the
+index.
+
+The route waits up to two seconds for the proof before it answers; the write
+is reported to the caller either way. A PDS that could not be asked is asked
+twice more, one and five seconds later, unless the transport has brought the
+row up to date in the meantime. If there is still no proof, or the proof does
+not verify, the index is left as it was, a warning naming the collection and
+repo is logged, the `cocore.mirror.failed` counter goes up, and the transport
+delivers the change as it would for a write made anywhere else.
+
+### What the exchange still reads after a delete
+
+A job and its payment authorization are the two records the exchange reads
+from a requester's repo when a provider's receipt for that job arrives, which
+can be after the requester has deleted them. They leave the index like any
+other deleted record: no list, page or lookup serves them. A copy of each is
+kept where only the exchange's settlement lookup reads it, until the
+authorization's `expiresAt` and never longer than seven days, so a receipt
+for work already under way can still settle. The copy is dropped if the
+record is written again, and when the account's data is wiped.
 
 ## Settings
 

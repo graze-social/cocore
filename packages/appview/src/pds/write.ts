@@ -18,9 +18,13 @@
 //
 // Only `dev.cocore.*` collections are writable.
 //
-// A write the PDS accepts is applied to this AppView's own index before the
-// response goes out: a create or update is indexed, a delete drops the row.
-// The wire intake carries the same change later and is the backstop.
+// After a write the PDS accepts, the route asks the caller's repo for proof
+// of what the written path now holds and brings this AppView's own index in
+// line with it: a proven create or update is indexed, a proven delete drops
+// the row (see indexer/write-confirm.ts). The PDS's answer alone changes
+// nothing in the index. The route waits a short while for that, so a read
+// that follows the write normally sees it; the wire intake carries the same
+// change later and is the backstop.
 //
 // These are an @effect/platform HttpRouter: each route is an Effect that
 // returns an HttpServerResponse. `buildPdsRouter` exposes the CANONICAL
@@ -36,9 +40,8 @@
 import type { Did } from "@atcute/lexicons";
 import { timingSafeEqual } from "node:crypto";
 import { HttpRouter, HttpServerRequest, type HttpServerResponse } from "@effect/platform";
-import { Effect, Metric } from "effect";
-import { logWarn, makeRuntime, metrics, record } from "@cocore/o11y";
-import type { RecordDeletion } from "@cocore/sdk";
+import { Effect } from "effect";
+import { logWarn } from "@cocore/o11y";
 import { withRecordType } from "@cocore/sdk/record-type";
 
 import type { AccountStore } from "../operational/account-store.ts";
@@ -48,26 +51,35 @@ import {
   restoreSession,
 } from "../auth/oauth-client.ts";
 import { bearer, err, header, jsonBody, ok, searchParams } from "../api/http-app.ts";
-import type { FirehoseEvent } from "../indexer/index.ts";
+import type { RecordPath } from "../indexer/jetstream-intake.ts";
+import { reportNotConfirmed } from "../indexer/write-confirm.ts";
 
 const COLLECTION_PREFIX = "dev.cocore.";
 
+/** How long a write route waits for the index to be brought in line before
+ *  it answers. A proof normally arrives well inside this. Past it the route
+ *  answers anyway and the confirmation finishes on its own. */
+const DEFAULT_INDEX_WAIT_MS = 2_000;
+
 /** The index this AppView serves its reads from, as far as a write needs it.
- *  The `Indexer` is one: `ingest` validates a record exactly as the wire
- *  intake does before storing it, and `remove` drops a deleted record's row. */
+ *  A route says which path it wrote or deleted; the index asks the repo for
+ *  proof and follows that, not the PDS's answer. The `WriteConfirmer` is one.
+ *  Neither call rejects. */
 export interface WriteIndex {
-  ingest(ev: FirehoseEvent): boolean;
-  remove(del: RecordDeletion): boolean;
+  written(path: RecordPath, cid: string): Promise<unknown>;
+  deleted(path: RecordPath): Promise<unknown>;
 }
 
 export interface PdsWriteContext {
   accounts: AccountStore;
   oauth: AppviewOAuthClient;
-  /** This AppView's own index. A write the PDS accepts is applied to it
-   *  before the response goes out, so a read that follows the write sees it
-   *  without waiting for the wire intake. When unset, writes still land on
-   *  the PDS and the intake catches up. */
+  /** This AppView's own index. After a write the PDS accepts, it is brought
+   *  in line with what the caller's repo provably holds, so a read that
+   *  follows the write sees it without waiting for the wire intake. When
+   *  unset, writes still land on the PDS and the intake catches up. */
   index?: WriteIndex;
+  /** Override for how long a route waits on `index` before answering. */
+  indexWaitMs?: number;
 }
 
 // ---- small helpers --------------------------------------------------
@@ -87,15 +99,6 @@ function secretEquals(a: string, b: string): boolean {
   return ab.length === bb.length && timingSafeEqual(ab, bb);
 }
 
-function rkeyFromUri(uri: string): string {
-  const parts = uri.split("/");
-  return parts[parts.length - 1] ?? "";
-}
-
-// Module o11y runtime (no-op until OTLP is configured), so a write the index
-// could not take emits a metric and a log line instead of vanishing.
-const indexRuntime = makeRuntime({ serviceName: "cocore-appview" });
-
 // The write routes used to tell the index about a write by POSTing to the
 // bridge's `dev.cocore.bridge.publish` / `.unpublish` routes, with no
 // credentials. Those routes have required the internal API key since the
@@ -103,65 +106,98 @@ const indexRuntime = makeRuntime({ serviceName: "cocore-appview" });
 // an update the wire intake indexed the record a moment later anyway. For a
 // delete nothing did: the intake ignored deletes, the refusal was never
 // looked at, and the row stayed in the index for good. The index is this
-// AppView's own store, one call away, so the write path now updates it
-// directly: there is no request left to refuse.
+// AppView's own store, so the write path now reaches it directly, and it
+// does so with a proof from the repo in hand, never with the PDS's answer.
 
-/** Count and log a write the index could not take. The record is already on
- *  (or gone from) the PDS, so the write itself succeeded and the caller is
- *  told so; the wire intake is what brings the index back in line. */
-function reportIndexFailure(
+/** A record key as the AT Protocol spells one. Keeps a URI's last segment
+ *  from being taken for a key when it is not one. */
+const RECORD_KEY = /^[A-Za-z0-9._:~-]{1,512}$/;
+
+/** The path of one record in `did`'s repo, or null when `rkey` is not a
+ *  record key. */
+function recordPath(did: string, collection: string, rkey: unknown): RecordPath | null {
+  if (typeof rkey !== "string" || !RECORD_KEY.test(rkey) || rkey === "." || rkey === "..") {
+    return null;
+  }
+  return { did, collection, rkey };
+}
+
+/** The path of a record the PDS says it wrote for `did`, or null when the
+ *  URI it returned is not one in that account's repo and that collection.
+ *  A create with no rkey learns its key from the PDS; nothing else about
+ *  the address is the PDS's to choose. */
+function writtenPath(did: string, collection: string, uri: unknown): RecordPath | null {
+  const prefix = `at://${did}/${collection}/`;
+  if (typeof uri !== "string" || !uri.startsWith(prefix)) return null;
+  return recordPath(did, collection, uri.slice(prefix.length));
+}
+
+/** Run one call into the index so that nothing it does can fail the write
+ *  it follows: a throw or a rejection is counted and logged, and the
+ *  returned promise always resolves. */
+function settled(
   op: "publish" | "unpublish",
-  args: { collection: string; repo: string },
-  cause: unknown,
-): void {
-  record(indexRuntime, Metric.increment(metrics.mirrorFailed));
-  record(
-    indexRuntime,
-    logWarn(`appview index ${op} failed; relying on the wire intake`, {
-      collection: args.collection,
-      repo: args.repo,
-      error: cause instanceof Error ? cause.message : String(cause),
-    }),
-  );
+  at: { collection: string; did: string },
+  start: () => Promise<unknown>,
+): Promise<void> {
+  try {
+    return start().then(
+      () => {},
+      (e: unknown) => reportNotConfirmed(op, at, e),
+    );
+  } catch (e) {
+    reportNotConfirmed(op, at, e);
+    return Promise.resolve();
+  }
 }
 
-/** Index a record the PDS just accepted. Never throws: the PDS write has
- *  already happened and must be reported as the success it is. Shared with
- *  the inference dispatch route, which writes job records the same way. */
-export function indexPublish(
+/** Start bringing the index in line with a create or update the PDS just
+ *  accepted for `did`. `out` is the PDS's answer: its URI is used only if
+ *  it names a record in `did`'s own repo and in the collection that was
+ *  written, and then only to learn the record key. Resolves when the index
+ *  has followed the write or could not; never rejects. Shared with the
+ *  inference dispatch route, which writes job records the same way. */
+export function followWritten(
   index: WriteIndex | undefined,
-  args: {
-    uri: string;
-    cid: string;
-    collection: string;
-    repo: string;
-    record: Record<string, unknown>;
-  },
-): void {
-  if (!index) return;
-  try {
-    index.ingest({
-      uri: args.uri,
-      cid: args.cid,
-      collection: args.collection,
-      repo: args.repo,
-      rkey: rkeyFromUri(args.uri),
-      record: args.record,
-    });
-  } catch (e) {
-    reportIndexFailure("publish", args, e);
+  did: string,
+  collection: string,
+  out: { uri?: unknown; cid?: unknown },
+): Promise<void> {
+  if (!index) return Promise.resolve();
+  const at = { collection, did };
+  const path = writtenPath(did, collection, out.uri);
+  const cid = out.cid;
+  if (!path || typeof cid !== "string" || cid.length === 0) {
+    reportNotConfirmed("publish", at, "the PDS answered with no usable uri and cid");
+    return Promise.resolve();
   }
+  return settled("publish", at, () => index.written(path, cid));
 }
 
-/** Drop the indexed row of a record the PDS just deleted (or no longer
- *  has). Never throws, for the same reason as {@link indexPublish}. */
-function indexUnpublish(index: WriteIndex | undefined, del: RecordDeletion): void {
-  if (!index) return;
-  try {
-    index.remove(del);
-  } catch (e) {
-    reportIndexFailure("unpublish", del, e);
-  }
+/** Start bringing the index in line with a delete: the PDS deleted the
+ *  record, or says it holds none. Resolves like {@link followWritten}. */
+function followDeleted(
+  index: WriteIndex | undefined,
+  did: string,
+  collection: string,
+  rkey: string,
+): Promise<void> {
+  if (!index) return Promise.resolve();
+  const path = recordPath(did, collection, rkey);
+  // No record can sit at a key that is not one, so no row can either.
+  if (!path) return Promise.resolve();
+  return settled("unpublish", path, () => index.deleted(path));
+}
+
+/** Wait for the index to follow a write, but not for long: the PDS write
+ *  has already happened and is reported as the success it is either way. */
+async function withinBudget(ctx: PdsWriteContext, following: Promise<void>): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const waited = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, ctx.indexWaitMs ?? DEFAULT_INDEX_WAIT_MS);
+  });
+  await Promise.race([following, waited]);
+  clearTimeout(timer);
 }
 
 function isAllowedCollection(c: unknown): c is string {
@@ -343,13 +379,7 @@ async function doCreate(
     cid: string;
     commit?: { cid: string; rev: string };
   };
-  indexPublish(ctx.index, {
-    uri: out.uri,
-    cid: out.cid,
-    collection: a.collection,
-    repo: did,
-    record: a.record,
-  });
+  await withinBudget(ctx, followWritten(ctx.index, did, a.collection, out));
   return ok({ uri: out.uri, cid: out.cid, commit: out.commit });
 }
 
@@ -384,13 +414,14 @@ async function doPut(
     });
   }
   const out = (await r.json()) as { uri: string; cid: string };
-  indexPublish(ctx.index, {
-    uri: out.uri,
-    cid: out.cid,
-    collection: a.collection,
-    repo: did,
-    record: a.record,
-  });
+  // The path is the one this route asked for; only the CID is the PDS's.
+  await withinBudget(
+    ctx,
+    followWritten(ctx.index, did, a.collection, {
+      uri: `at://${did}/${a.collection}/${a.rkey}`,
+      cid: out.cid,
+    }),
+  );
   return ok({ uri: out.uri, cid: out.cid });
 }
 
@@ -402,7 +433,6 @@ async function doDelete(
   meta: PdsMeta,
 ): Promise<HttpServerResponse.HttpServerResponse> {
   const uri = `at://${did}/${a.collection}/${a.rkey}`;
-  const deletion: RecordDeletion = { uri, collection: a.collection, repo: did, rkey: a.rkey };
   const r = await pdsCall(
     session,
     `/xrpc/com.atproto.repo.deleteRecord`,
@@ -426,7 +456,13 @@ async function doDelete(
       // not nothing: the version the caller named is gone, which is all the
       // caller asked, but the index row belongs to a record that still
       // exists and stays.
-      if (!/InvalidSwap/i.test(text)) indexUnpublish(ctx.index, deletion);
+      //
+      // Any other answer here is only a claim that the path is empty, and
+      // it need not even come from the PDS (a proxy in front of it answers
+      // 404 too). The row goes only if the repo proves the path empty.
+      if (!/InvalidSwap/i.test(text)) {
+        await withinBudget(ctx, followDeleted(ctx.index, did, a.collection, a.rkey));
+      }
       return ok({ uri, alreadyGone: true });
     }
     return err(r.status >= 500 ? 502 : r.status, {
@@ -434,7 +470,7 @@ async function doDelete(
       message: `deleteRecord ${a.collection}: ${text.slice(0, 300)}`,
     });
   }
-  indexUnpublish(ctx.index, deletion);
+  await withinBudget(ctx, followDeleted(ctx.index, did, a.collection, a.rkey));
   return ok({ uri });
 }
 

@@ -36,7 +36,7 @@
 // seconds, so a crash or a flaky PDS replays rather than drops. Indexing is
 // idempotent (store.upsert is keyed by uri), so replays are harmless.
 
-import { IdResolver } from "@atproto/identity";
+import { IdResolver, MemoryCache } from "@atproto/identity";
 import { RepoVerificationError, cborToLexRecord, readCar, verifyProofs } from "@atproto/repo";
 import { logWarn, makeRuntime, metrics, record, type O11yRuntime } from "@cocore/o11y";
 import type { Firehose as CocoreFirehose, IndexedRecord, RecordDeletion } from "@cocore/sdk";
@@ -360,10 +360,27 @@ export function isPublicHttpsOrigin(endpoint: string): boolean {
   return !/\.(localhost|local|internal|svc|lan|home|arpa)$/.test(host);
 }
 
+/** How long a cached DID document is used as is, and how long at most. Short
+ *  on purpose: the document names the key every proof is checked against,
+ *  and a key that has been rotated away must stop being accepted soon. */
+const IDENTITY_FRESH_MS = 60_000;
+const IDENTITY_MAX_MS = 5 * 60_000;
+
 /** Production network seams: PLC / did:web via @atproto/identity, and the
- *  author's PDS over HTTPS. */
-function defaultIntakeDeps(): IntakeDeps {
-  const idResolver = new IdResolver({ timeout: 5_000 });
+ *  author's PDS over HTTPS.
+ *
+ *  `cacheIdentity` keeps resolved DID documents for a few minutes. The
+ *  intake does without. The write routes ask for a proof on every write an
+ *  account makes, and would otherwise resolve the same document each time.
+ *  A proof that fails against a cached document is tried once more against
+ *  a fresh one (`forceRefresh`), so a rotated key is picked up at once. */
+export function defaultIntakeDeps(opts: { cacheIdentity?: boolean } = {}): IntakeDeps {
+  const idResolver = new IdResolver({
+    timeout: 5_000,
+    ...(opts.cacheIdentity
+      ? { didCache: new MemoryCache(IDENTITY_FRESH_MS, IDENTITY_MAX_MS) }
+      : {}),
+  });
   return {
     resolveIdentity: async (did, forceRefresh) => {
       const data = await idResolver.did.resolveAtprotoData(did, forceRefresh);
@@ -371,7 +388,7 @@ function defaultIntakeDeps(): IntakeDeps {
     },
     fetchRecordProof: async (pds, path) => {
       if (!isPublicHttpsOrigin(pds)) {
-        console.error(`jetstream-intake: not fetching ${path.did} from non-public PDS "${pds}"`);
+        console.error(`repo proof: not fetching ${path.did} from non-public PDS "${pds}"`);
         return null;
       }
       const url = new URL("/xrpc/com.atproto.sync.getRecord", pds);
@@ -478,6 +495,7 @@ export interface JetstreamIntakeStats {
 interface Job {
   /** A create or update carries the CID to verify; a delete carries none. */
   hint: RecordHint | RecordPath;
+  uri: string;
   key: string;
   timeUs: number;
   attempt: number;
@@ -511,7 +529,14 @@ export class JetstreamIntake {
   private active = new Set<string>();
   /** Hints recently settled, so a reconnect rewind does not refetch them. */
   private recent = new Set<string>();
-  /** Verification runs one hint at a time, in arrival order. */
+  /** The key of the newest hint in hand for each URI that has one. */
+  private latest = new Map<string, string>();
+  /** Keys of hints in hand that were seen again while in hand. */
+  private seenAgain = new Set<string>();
+  /** Verification runs one hint at a time, first attempts and retries
+   *  alike, each from its fetch to its effect on the index. A hint's answer
+   *  is the repo at the moment its PDS was asked, so two of them overlapping
+   *  could apply the older answer last. */
   private queue: Promise<void> = Promise.resolve();
   private attempts = 0;
   private lastPersisted: number | undefined;
@@ -696,7 +721,8 @@ export class JetstreamIntake {
       this.tracker.observe(evt.timeUs);
       return;
     }
-    if (this.active.has(key) || this.recent.has(key)) {
+    const inHand = this.active.has(key);
+    if (!inHand && this.recent.has(key)) {
       this.tracker.observe(evt.timeUs);
       return;
     }
@@ -706,11 +732,33 @@ export class JetstreamIntake {
     // again; after a write, a second delete has to be acted on again.
     if (isRecordHint(hint)) this.recent.delete(`${uri}@${DELETE_KEY}`);
     else this.forgetRecent(uri);
+    // This event is now the newest thing known about the URI. Only the hint
+    // that is still the newest when it settles is remembered (see `settle`).
+    this.latest.set(uri, key);
+    if (inHand) {
+      // The same hint is in hand already. Its PDS may have been asked before
+      // this event happened (a delete, a write back, and this second delete,
+      // all while the first delete waits on a retry), so what it brings back
+      // can predate this event. Have it ask once more when it is done.
+      this.seenAgain.add(key);
+      this.tracker.observe(evt.timeUs);
+      return;
+    }
     this.counts.hints += 1;
     this.active.add(key);
     this.tracker.begin(evt.timeUs);
-    const job: Job = { hint, key, timeUs: evt.timeUs, attempt: 0 };
-    this.queue = this.queue.then(() => this.process(job));
+    const job: Job = { hint, uri, key, timeUs: evt.timeUs, attempt: 0 };
+    this.enqueue(job);
+  }
+
+  /** Put a hint at the back of the queue. A failure inside one hint must
+   *  not end the chain: every later hint would be skipped. */
+  private enqueue(job: Job): void {
+    this.queue = this.queue
+      .then(() => this.process(job))
+      .catch((e: unknown) => {
+        console.error(`jetstream-intake: ${job.key} failed: ${(e as Error).message}`);
+      });
   }
 
   /** Forget every settled hint for one URI. */
@@ -752,7 +800,7 @@ export class JetstreamIntake {
       this.reportSkipped(job, "rejected");
     }
     record(runtime, Metric.increment(metrics.intakeRecords(outcome.kind)));
-    this.settle(job);
+    this.finish(job);
   }
 
   /** A delete hint: remove the indexed row only on proof that the author's
@@ -786,6 +834,17 @@ export class JetstreamIntake {
       console.error(`jetstream-intake: rejected ${job.key}: ${outcome.reason}`);
     }
     record(runtime, Metric.increment(metrics.intakeRecords(outcome.kind)));
+    this.finish(job);
+  }
+
+  /** A hint has its answer. If the same hint arrived again while it was in
+   *  hand, the answer may be older than that arrival: ask once more. */
+  private finish(job: Job): void {
+    if (this.seenAgain.delete(job.key) && !this.stopped) {
+      job.attempt = 0;
+      this.enqueue(job);
+      return;
+    }
     this.settle(job);
   }
 
@@ -799,14 +858,20 @@ export class JetstreamIntake {
         `jetstream-intake: giving up on ${job.key} after ${job.attempt + 1} attempts: ${message}`,
       );
       this.reportSkipped(job, "dropped");
-      this.settle(job);
+      // `finish`, not `settle`: if the same hint arrived again while this one
+      // was failing, that arrival has had no attempt of its own yet.
+      this.finish(job);
       return;
     }
     job.attempt += 1;
     this.counts.retried += 1;
     const timer = setTimeout(() => {
       this.retryTimers.delete(timer);
-      void this.process(job);
+      // Through the queue, like a first attempt. Run on its own, a retry's
+      // fetch could overlap a newer hint for the same record and land after
+      // it: a delete's proof of absence applied over a record that had been
+      // written back in between, or the reverse.
+      this.enqueue(job);
     }, delay);
     this.retryTimers.add(timer);
   }
@@ -825,10 +890,19 @@ export class JetstreamIntake {
 
   private settle(job: Job): void {
     this.active.delete(job.key);
-    this.recent.add(job.key);
-    if (this.recent.size > RECENT_KEYS_MAX) {
-      const oldest = this.recent.values().next().value;
-      if (oldest !== undefined) this.recent.delete(oldest);
+    this.seenAgain.delete(job.key);
+    // Remember a hint as handled only if nothing newer arrived for its URI
+    // while it was in hand. A delete that waited on a retry and finishes
+    // after the record was written back must not leave its key behind: the
+    // next real delete of that record would look like a replay of it and be
+    // skipped. The same goes for a write that finishes after a delete.
+    if (this.latest.get(job.uri) === job.key) {
+      this.latest.delete(job.uri);
+      this.recent.add(job.key);
+      if (this.recent.size > RECENT_KEYS_MAX) {
+        const oldest = this.recent.values().next().value;
+        if (oldest !== undefined) this.recent.delete(oldest);
+      }
     }
     this.tracker.end(job.timeUs);
   }

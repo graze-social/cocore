@@ -22,7 +22,11 @@ import { validateIngest } from "./validate-ingest.ts";
 // subpath as the in-process Indexer — no separate import path,
 // no separate package.json `exports` entry.
 export { RelayFirehose, type RelayFirehoseOpts } from "./relay-firehose.ts";
-export { JetstreamIntake, type JetstreamIntakeOpts } from "./jetstream-intake.ts";
+export {
+  JetstreamIntake,
+  defaultIntakeDeps,
+  type JetstreamIntakeOpts,
+} from "./jetstream-intake.ts";
 export { IntakeCompare } from "./intake-compare.ts";
 export { AccountFollower } from "./account-status.ts";
 
@@ -61,9 +65,18 @@ export class Indexer {
    *  Returns true only when the record was actually indexed. Records that fail
    *  ingest validation (H4: lexicon-invalid, signer-mismatch, or oversized)
    *  are dropped and logged — the AppView is a cache and must never surface a
-   *  forged or malformed record as canonical. */
+   *  forged or malformed record as canonical.
+   *
+   *  The row is keyed by `uri` and everything else in the index trusts that
+   *  a row's `repo` is the repo its URI names. So the URI has to be the one
+   *  the event's own repo, collection and rkey spell, as it is for `remove`:
+   *  an event for one repo must not be able to write a row in another's. */
   ingest(ev: FirehoseEvent): boolean {
     if (!isCocoreCollection(ev.collection)) return false;
+    if (ev.uri !== `at://${ev.repo}/${ev.collection}/${ev.rkey}`) {
+      console.error(`indexer: dropped ${ev.uri}: uri does not match its repo and key`);
+      return false;
+    }
     const check = validateIngest(ev.collection, ev.repo, ev.record);
     if (!check.ok) {
       console.error(`indexer: dropped ${ev.collection} ${ev.uri} from ${ev.repo}: ${check.reason}`);

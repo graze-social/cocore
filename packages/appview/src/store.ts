@@ -8,7 +8,7 @@
 // for swapping. M3 ships a Postgres adapter for production deployments.
 
 import Database from "better-sqlite3";
-import type { Database as DB } from "better-sqlite3";
+import type { Database as DB, Statement } from "better-sqlite3";
 
 /** Pull a record body's `createdAt` (RFC3339 string) if present. Provider
  *  and job records carry one; the provider agent stamps a fresh value on
@@ -277,6 +277,20 @@ CREATE TABLE IF NOT EXISTS cursor (
   v TEXT NOT NULL
 );
 
+-- A requester's job or payment authorization that was deleted from the repo
+-- while the authorization could still be charged. Nothing reads this table
+-- but getHeldForSettlement: no list, page or lookup serves a row from it.
+CREATE TABLE IF NOT EXISTS settlement_holds (
+  uri TEXT PRIMARY KEY,
+  cid TEXT NOT NULL,
+  collection TEXT NOT NULL,
+  repo TEXT NOT NULL,
+  rkey TEXT NOT NULL,
+  body TEXT NOT NULL,
+  indexed_at TEXT NOT NULL,
+  hold_until_ms INTEGER NOT NULL
+);
+
 -- Rows of accounts that are inactive at their PDS (deactivated, suspended,
 -- taken down, or deleted and still inside the grace period). No read that
 -- serves the index looks here, so nothing of such an account is served; the
@@ -326,8 +340,54 @@ CREATE TABLE IF NOT EXISTS restored_repos (
 
 const RECORD_COLUMNS = "uri, cid, collection, repo, rkey, body, indexed_at";
 
-/** The two statements an upsert needs, for one of the two record tables. */
-function prepareWriter(db: DB, table: "records" | "records_set_aside") {
+const JOB_COLLECTION = "dev.cocore.compute.job";
+const PAYMENT_AUTHORIZATION_COLLECTION = "dev.cocore.compute.paymentAuthorization";
+
+/** The longest a deleted job or payment authorization is kept for the
+ *  exchange, whatever expiry the authorization states. */
+export const SETTLEMENT_HOLD_MAX_MS = 7 * 24 * 60 * 60 * 1000;
+
+interface StoredRow {
+  uri: string;
+  cid: string;
+  collection: string;
+  repo: string;
+  rkey: string;
+  body: string;
+  indexedAt: string;
+}
+
+/** `expiresAt` of a record body as epoch ms, or null when there is none to
+ *  read. */
+function expiresAtMs(body: unknown): number | null {
+  if (!body || typeof body !== "object") return null;
+  const v = (body as Record<string, unknown>)["expiresAt"];
+  if (typeof v !== "string") return null;
+  const ms = Date.parse(v);
+  return Number.isNaN(ms) ? null : ms;
+}
+
+function parseBody(raw: string): unknown {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+/** A watch on one row, for a caller that reads a repo over the network and
+ *  then writes what it read: see {@link Store.watchRow}. */
+export interface RowWatch {
+  /** Whether anything wrote to or removed the row since the watch began. */
+  changed(): boolean;
+  close(): void;
+}
+
+/** The two statements an upsert needs, for one of the two record tables.
+ *  `unhold` drops the copy of a deleted record that is kept for the exchange
+ *  (settlement_holds): a write that is applied means the record is in its
+ *  repo again, in whichever table its account's rows are. */
+function prepareWriter(db: DB, table: "records" | "records_set_aside", unhold: Statement) {
   const upsert = db.prepare(
     `INSERT INTO ${table} (uri, cid, collection, repo, rkey, body)
        VALUES (@uri, @cid, @collection, @repo, @rkey, @body)
@@ -354,6 +414,7 @@ function prepareWriter(db: DB, table: "records" | "records_set_aside") {
     const existing = row?.createdAt ?? null;
     if (existing !== null && isStaleVersion(incoming, existing)) return;
     upsert.run(params);
+    unhold.run(params["uri"]);
   });
   return { upsert, guardedUpsert };
 }
@@ -390,8 +451,6 @@ function storedTimeMs(value: string): number {
   return Number.isNaN(ms) ? 0 : ms;
 }
 
-type StoredRow = Omit<IndexedRecord, "body"> & { body: string };
-
 export class Store {
   readonly db: DB;
   /** Writes for an account in good standing: the table every read uses. */
@@ -412,13 +471,21 @@ export class Store {
   private repoRecordsStmt;
   private clearInactive;
   private getByCollectionStmt;
+  private holdStmt;
+  private heldStmt;
+  private unholdStmt;
+  private dropExpiredHoldsStmt;
+  private dropRepoHoldsStmt;
+  private deleteHoldingTxn;
+  private rowWatches = new Map<string, Set<{ changed: boolean }>>();
 
   constructor(path: string) {
     this.db = new Database(path);
     this.db.pragma("journal_mode = WAL");
     this.db.exec(SCHEMA);
-    this.served = prepareWriter(this.db, "records");
-    this.setAside = prepareWriter(this.db, "records_set_aside");
+    this.unholdStmt = this.db.prepare(`DELETE FROM settlement_holds WHERE uri = ?`);
+    this.served = prepareWriter(this.db, "records", this.unholdStmt);
+    this.setAside = prepareWriter(this.db, "records_set_aside", this.unholdStmt);
     this.inactiveStatusStmt = this.db.prepare(
       `SELECT status, since FROM inactive_repos WHERE did = ?`,
     );
@@ -454,8 +521,10 @@ export class Store {
       (incoming: string | null, params: Record<string, unknown>) => {
         takeAside.run(params["uri"]);
         this.deleteStmt.run(params["uri"]);
-        if (incoming === null) this.setAside.upsert.run(params);
-        else this.setAside.guardedUpsert(incoming, params);
+        if (incoming === null) {
+          this.setAside.upsert.run(params);
+          this.unholdStmt.run(params["uri"]);
+        } else this.setAside.guardedUpsert(incoming, params);
       },
     );
     this.getStmt = this.db.prepare(
@@ -487,17 +556,128 @@ export class Store {
        FROM records WHERE collection = ?
        ORDER BY indexed_at DESC LIMIT ?`,
     );
+    this.holdStmt = this.db.prepare(
+      `INSERT INTO settlement_holds (uri, cid, collection, repo, rkey, body, indexed_at, hold_until_ms)
+       VALUES (@uri, @cid, @collection, @repo, @rkey, @body, @indexedAt, @holdUntilMs)
+       ON CONFLICT(uri) DO UPDATE SET
+         cid = excluded.cid,
+         body = excluded.body,
+         indexed_at = excluded.indexed_at,
+         hold_until_ms = excluded.hold_until_ms`,
+    );
+    this.heldStmt = this.db.prepare(
+      `SELECT uri, cid, collection, repo, rkey, body, indexed_at as indexedAt
+       FROM settlement_holds WHERE uri = ? AND hold_until_ms > ?`,
+    );
+    this.dropExpiredHoldsStmt = this.db.prepare(
+      `DELETE FROM settlement_holds WHERE hold_until_ms <= ?`,
+    );
+    this.dropRepoHoldsStmt = this.db.prepare(`DELETE FROM settlement_holds WHERE repo = ?`);
+    // Read the row, keep a copy if settlement may still need it, drop the
+    // row: one step, so the copy is exactly the row that was removed. A URI
+    // is in one of the two record tables at a time, and a row that is set
+    // aside is treated like a served one: the requester's half of a job in
+    // flight is kept for the exchange whichever table it was in.
+    this.deleteHoldingTxn = this.db.transaction((uri: string, nowMs: number) => {
+      const row = (this.getStmt.get(uri) ?? this.getSetAsideStmt.get(uri)) as StoredRow | undefined;
+      if (!row) return false;
+      if (
+        row.collection === JOB_COLLECTION ||
+        row.collection === PAYMENT_AUTHORIZATION_COLLECTION
+      ) {
+        const holdUntilMs = this.settlementHoldUntilMs(row, nowMs);
+        if (holdUntilMs > nowMs) this.holdStmt.run({ ...row, holdUntilMs });
+      }
+      this.deleteStmt.run(uri);
+      this.deleteSetAsideStmt.run(uri);
+      return true;
+    });
   }
 
   /** Drop the indexed copy of a record. Mirrors a PDS deleteRecord
    *  call so the AppView's dashboards stop showing a record the
    *  user just removed from their repo. Returns true if a row was
    *  deleted. A copy that is set aside goes too, so it cannot come back
-   *  when its account does. */
-  delete(uri: string): boolean {
-    const served = this.deleteStmt.run(uri).changes;
-    const setAside = this.deleteSetAsideStmt.run(uri).changes;
-    return served + setAside > 0;
+   *  when its account does.
+   *
+   *  A job or a payment authorization is the requester's half of a job in
+   *  flight: the exchange reads both when the provider's receipt arrives,
+   *  which can be after the requester removed them. So the row leaves the
+   *  index like any other, and a copy is kept where only
+   *  {@link getHeldForSettlement} reads it, until the authorization can no
+   *  longer be charged. */
+  delete(uri: string, nowMs: number = Date.now()): boolean {
+    const removed = this.deleteHoldingTxn.immediate(uri, nowMs);
+    this.markRowChanged(uri);
+    return removed;
+  }
+
+  /** When a deleted job or payment authorization stops being of use to the
+   *  exchange: when the authorization expires (a settlement attempted after
+   *  that is refused whatever else is true), and never later than
+   *  SETTLEMENT_HOLD_MAX_MS from now. A job is charged under the
+   *  authorization it names, so it is kept as long as that one. With no
+   *  expiry to read, the cap alone applies. */
+  private settlementHoldUntilMs(row: StoredRow, nowMs: number): number {
+    const cap = nowMs + SETTLEMENT_HOLD_MAX_MS;
+    const body = parseBody(row.body);
+    let expiry: number | null;
+    if (row.collection === PAYMENT_AUTHORIZATION_COLLECTION) {
+      expiry = expiresAtMs(body);
+    } else {
+      const ref = (body as { paymentAuthorization?: { uri?: unknown } } | null)
+        ?.paymentAuthorization;
+      const authUri = typeof ref?.uri === "string" ? ref.uri : null;
+      const auth = authUri
+        ? ((this.getStmt.get(authUri) as StoredRow | undefined) ??
+          (this.heldStmt.get(authUri, nowMs) as StoredRow | undefined))
+        : undefined;
+      expiry = auth ? expiresAtMs(parseBody(auth.body)) : null;
+    }
+    return expiry === null ? cap : Math.min(expiry, cap);
+  }
+
+  /** The copy of a deleted job or payment authorization that is being kept
+   *  for the exchange, or null. For the settlement resolver and nothing
+   *  else: a record its author deleted is not served to anyone. A copy past
+   *  its time is dropped here, on the way. */
+  getHeldForSettlement(uri: string, nowMs: number = Date.now()): IndexedRecord | null {
+    this.dropExpiredHoldsStmt.run(nowMs);
+    const row = this.heldStmt.get(uri, nowMs) as StoredRow | undefined;
+    if (!row) return null;
+    return { ...row, body: parseBody(row.body) };
+  }
+
+  /** Watch one row while a proof of what its repo holds is fetched. A fetch
+   *  takes time, and what it brings back is the repo as it was when the PDS
+   *  answered. If the row was written or removed in the meantime, by the
+   *  wire intake or anything else, that change is at least as likely to be
+   *  the newer one, and applying the fetched answer over it could leave the
+   *  index on an old state with nothing left to correct it. The caller
+   *  checks `changed()` before it writes and closes the watch when done. */
+  watchRow(uri: string): RowWatch {
+    const watch = { changed: false };
+    let set = this.rowWatches.get(uri);
+    if (!set) {
+      set = new Set();
+      this.rowWatches.set(uri, set);
+    }
+    set.add(watch);
+    return {
+      changed: () => watch.changed,
+      close: () => {
+        const current = this.rowWatches.get(uri);
+        if (!current) return;
+        current.delete(watch);
+        if (current.size === 0) this.rowWatches.delete(uri);
+      },
+    };
+  }
+
+  private markRowChanged(uri: string): void {
+    const set = this.rowWatches.get(uri);
+    if (!set) return;
+    for (const watch of set) watch.changed = true;
   }
 
   /** Hard-delete every row tied to a single DID. "Tied" means:
@@ -530,9 +710,16 @@ export class Store {
       for (const table of ["inactive_repos", "account_checks", "restored_repos"] as const) {
         this.db.prepare(`DELETE FROM ${table} WHERE did = ?`).run(did);
       }
+      // A wipe is the account owner asking for everything to go, copies kept
+      // for the exchange included.
+      this.dropRepoHoldsStmt.run(did);
       return removed;
     });
-    return wipe.immediate();
+    const removed = wipe.immediate();
+    // Rows in other repos went too, so any proof in flight may now be older
+    // than the index.
+    for (const set of this.rowWatches.values()) for (const watch of set) watch.changed = true;
+    return removed;
   }
 
   // ---- account standing ---------------------------------------------------
@@ -739,6 +926,9 @@ export class Store {
       rkey: rec.rkey,
       body: JSON.stringify(rec.body),
     };
+    // Whatever happens below, something tried to write this row: a proof
+    // fetched before now may be older than what the writer had.
+    this.markRowChanged(rec.uri);
     const incoming = bodyCreatedAt(rec.body);
     // An account that is inactive at its PDS is not served. Whatever arrives
     // for it meanwhile (a replayed commit, or a new one whose reactivation
@@ -751,6 +941,9 @@ export class Store {
     if (incoming === null) {
       // No version to compare — plain last-writer-wins, no read needed.
       this.served.upsert.run(params);
+      // The record is in its repo again: the index serves it, and the copy
+      // that was kept for the exchange is not needed.
+      this.unholdStmt.run(rec.uri);
       return;
     }
     // Versioned record — guard the write atomically (see prepareWriter).

@@ -28,6 +28,8 @@ import { buildDevicePairRouter } from "../devicepair/routes.ts";
 import { parseReturnHosts, parseTrustedProxyHops } from "../devicepair/pair-meta.ts";
 import { PairStore } from "../devicepair/pair-store.ts";
 import { Indexer } from "../indexer/index.ts";
+import { defaultIntakeDeps, type IntakeDeps } from "../indexer/jetstream-intake.ts";
+import { WriteConfirmer } from "../indexer/write-confirm.ts";
 import { buildInferenceRouter } from "../inference/routes.ts";
 import { AccountStore } from "../operational/account-store.ts";
 import { buildInternalPdsRouter, buildPdsRouter, buildProxyAliasRouter } from "../pds/write.ts";
@@ -49,6 +51,13 @@ export interface BuildServerOptions {
   /** Bridge base URL, for the ledger reads behind `/api/agent/status`. PDS
    *  writes do not go through it: they update this AppView's index directly. */
   bridgeUrl?: string;
+  /** Where the write routes get proof of what a repo holds after a write
+   *  (DID document, then `com.atproto.sync.getRecord` from the repo's own
+   *  PDS). With it, a write is followed in this AppView's index as soon as
+   *  the repo proves it. Without it the write routes leave the index alone
+   *  and the wire intake is the only thing that feeds it: an answer from a
+   *  PDS is never indexed on its own. */
+  repoProof?: IntakeDeps;
   /** Shared secret the console presents to hand off a freshly minted
    *  OAuth session (`POST /internal/oauth-session`). When unset, the
    *  handoff endpoints are not registered. */
@@ -337,12 +346,16 @@ function buildAppviewRouters(
 
   // PDS-write executor + its `/api/pds/*` alias (a paired agent's apiBase
   // points at this AppView and appends `/api/pds/...`).
-  // The write routes apply each write to the index these routers read from,
-  // through the same validating Indexer the wire intake feeds.
-  const index = new Indexer(store);
+  // The write routes have the index these routers read from follow each
+  // write, through the same validating Indexer the wire intake feeds and on
+  // the same evidence: a proof from the author's repo (see
+  // indexer/write-confirm.ts).
+  const index = opts.repoProof
+    ? new WriteConfirmer(new Indexer(store), store, opts.repoProof)
+    : undefined;
 
   if (opts.accountStore && oauth) {
-    const pctx = { accounts: opts.accountStore, oauth, index };
+    const pctx = { accounts: opts.accountStore, oauth, ...(index ? { index } : {}) };
     const pds = buildPdsRouter(pctx);
     routers.push(pds, pds.pipe(HttpRouter.prefixAll("/api")));
     // Deprecated legacy alias: agents still on the pre-cutover
@@ -386,7 +399,7 @@ function buildAppviewRouters(
         appviewDid: opts.appviewDid,
         advisorUrl: opts.advisorUrl,
         exchangeDid: opts.exchangeDid ?? "did:web:exchange.local",
-        index,
+        ...(index ? { index } : {}),
       }),
     );
     console.error("appview: inference.dispatch endpoint enabled");
@@ -487,6 +500,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     appviewDid,
     bridgeUrl: process.env["COCORE_BRIDGE_URL"],
     internalSecret: process.env["COCORE_INTERNAL_SECRET"],
+    repoProof: defaultIntakeDeps({ cacheIdentity: true }),
   };
 
   // H5: keep the `/internal/*` takeover surface (mint-key, reset-did,
