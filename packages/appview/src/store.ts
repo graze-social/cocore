@@ -316,7 +316,10 @@ CREATE INDEX IF NOT EXISTS records_set_aside_repo_idx ON records_set_aside(repo)
 -- One row per account whose rows are set aside, with the status its PDS
 -- gave and when that status was first seen (an ISO time; it starts again
 -- when the status changes). While an account is listed here, upsert writes
--- its rows to records_set_aside.
+-- its rows to records_set_aside. One status is not a PDS's: "returning" is
+-- written by indexer/account-status.ts for an account whose PDS says it is
+-- active while its rows still wait, for a bounded time, for the proof of a
+-- delete (see unproven_deletes).
 CREATE TABLE IF NOT EXISTS inactive_repos (
   did TEXT PRIMARY KEY,
   status TEXT NOT NULL,

@@ -69,6 +69,16 @@
 // the proof is asked for once more for each delete remembered for that
 // account, before any of its set-aside rows return. The row goes only when
 // the signed commit shows nothing at that path, exactly as on the intake.
+//
+// A PDS can answer for the account and still not for the record: a 5xx or a
+// 429 on the proof, or no answer in time. The answer about the account
+// stands all the same. From then on the account is held as `returning`, not
+// under the status it had, so a deleted account's count towards removal has
+// ended. Its rows wait for the proof while the look is retried, half an hour
+// at most, and are then served again whatever became of the proof: an
+// account its PDS says is active is not kept hidden for want of a proof
+// about one of its records. The delete stays remembered, and the next look
+// asks again.
 
 import { IdResolver } from "@atproto/identity";
 import { makeRuntime, metrics, record, type O11yRuntime } from "@cocore/o11y";
@@ -146,6 +156,17 @@ const UNPROVEN_DELETE_ASKS = 3;
  *  written, removed or reported deleted again while the answer was on its
  *  way, the answer is asked for afresh, this many times at most per look. */
 const FRESH_PROOF_TRIES = 3;
+/** How an account is held while its PDS says it is active and the proof for
+ *  a delete remembered for it cannot be asked for. Not a status a PDS gives:
+ *  the follower writes it in place of the status the account was set aside
+ *  under, which also ends a deleted account's count towards removal. */
+const RETURNING = "returning";
+/** The longest an account stays held that way, counted from when its PDS
+ *  first said active. A little more than the retries of one look add up to.
+ *  The time is in the store with the mark, so it also ends the wait of a
+ *  look that keeps starting over: one cut short by a restart, or one a new
+ *  hint sends back to its first attempt. */
+const RETURN_HOLD_MS = 30 * 60 * 1000;
 
 // ------------------------------------------------------------- standing ----
 
@@ -693,19 +714,21 @@ export class AccountFollower {
     check.again = false;
     let standing: AccountStanding;
     try {
-      standing = await fetchAccountStanding(this.deps, did);
-      // An active account's PDS serves its record proofs. Ask now for the
-      // ones it would not serve when a delete was heard of, before `apply`
-      // brings any set-aside row back. A PDS that cannot be asked for one
-      // right now is a check that could not be made, like a status that
-      // could not be asked for: nothing is restored on half an answer, and
-      // the check is tried again.
-      if (standing.kind === "active" && !this.stopped) await this.settleDeletes(did);
+      standing = await this.look(did);
     } catch (err) {
       if (this.stopped) return;
-      if (check.sweep) this.leaveForNextSweep(did, err);
-      else this.retryOrDrop(did, check, err);
-      return;
+      if (!this.returnIsDue(did, check)) {
+        if (check.sweep) this.leaveForNextSweep(did, err);
+        else this.retryOrDrop(did, check, err);
+        return;
+      }
+      // The last answer this index could act on said the account is active,
+      // and its rows have waited for the rest as long as they are made to.
+      const message = err instanceof Error ? err.message : String(err);
+      this.log(
+        `accounts: ${did} is active at its PDS by the last answer this index could use, and the proof for a delete it reported could not be had in time (${message}); its rows are served again without it, and the delete is asked about on a later look`,
+      );
+      standing = { kind: "active" };
     }
     // Stopped while the PDS was answering: start nothing now. The check is
     // still queued in the store for the next start.
@@ -726,6 +749,64 @@ export class AccountFollower {
     this.checks.delete(did);
     // A sweep's check was never written to the store.
     if (!check.sweep) this.store.clearAccountCheck(did);
+  }
+
+  /** Ask the account's PDS how the account stands and, if it is active, for
+   *  the proof of every delete remembered for it: an active account's PDS
+   *  serves its record proofs, and they are asked for before `apply` brings
+   *  any set-aside row back. Throws when the DID document or the PDS cannot
+   *  be asked right now. If it was a proof that could not be asked for, the
+   *  answer about the account is kept first (see `holdAsReturning`). */
+  private async look(did: string): Promise<AccountStanding> {
+    const standing = await fetchAccountStanding(this.deps, did);
+    if (this.stopped) return standing;
+    if (standing.kind === "unclear") {
+      // The index does not act on such an answer. For an account that is
+      // waiting to return it counts as no answer, so the wait ends when it
+      // is due and not whenever the PDS next gives a usable status.
+      if (this.store.inactiveStatus(did) !== RETURNING) return standing;
+      throw new Error(`no usable status from its PDS (${standing.detail})`);
+    }
+    if (standing.kind !== "active") return standing;
+    try {
+      await this.settleDeletes(did);
+    } catch (err) {
+      // One of the service's own accounts is never held back: `apply`
+      // serves its rows whatever its PDS says.
+      if (this.exempt.has(did) && this.store.inactiveStatus(did) !== null) return standing;
+      this.holdAsReturning(did, err);
+      throw err;
+    }
+    return standing;
+  }
+
+  /** The account's PDS has just said it is active, and the proof for a
+   *  delete remembered for it could not be asked for. If its rows are set
+   *  aside, keep the answer: hold the account as `returning` from now. The
+   *  status it was set aside under no longer holds, and for a deleted
+   *  account that is what starts the count towards removal again if its PDS
+   *  ever says deleted once more. */
+  private holdAsReturning(did: string, err: unknown): void {
+    const held = this.store.inactiveStatus(did);
+    if (held === null || held === RETURNING) return;
+    this.store.markRepoInactive(did, RETURNING, this.now());
+    const message = err instanceof Error ? err.message : String(err);
+    this.log(
+      `accounts: ${did} is active again at its PDS (was ${held}), and the proof for a delete it reported cannot be asked for yet (${message}); its rows wait for it, ${Math.round(RETURN_HOLD_MS / 60_000)} minutes at most`,
+    );
+  }
+
+  /** Whether an account held as `returning` has waited long enough for the
+   *  look in hand to serve its rows again without the answer it could not
+   *  get: the look has no attempt left, or the account has been held for
+   *  `RETURN_HOLD_MS`. False for any other account. */
+  private returnIsDue(did: string, check: Check): boolean {
+    const held = this.store.inactiveStanding(did);
+    if (held?.status !== RETURNING) return false;
+    // A sweep's check is tried once.
+    if (check.sweep || this.retryDelays[check.attempt] === undefined) return true;
+    // A stored time that cannot be read counts as no time gone by.
+    return held.sinceMs > 0 && this.now() - held.sinceMs >= RETURN_HOLD_MS;
   }
 
   private async apply(did: string, standing: AccountStanding): Promise<void> {
@@ -819,7 +900,7 @@ export class AccountFollower {
   /** Ask again about every delete remembered for this account. Called when
    *  its PDS has just said the account is active. Throws when the DID
    *  document or the PDS cannot be asked right now; what was settled before
-   *  that stays settled, and the caller tries the check again. */
+   *  that stays settled, and the caller decides what becomes of the look. */
   private async settleDeletes(did: string): Promise<void> {
     let after = "";
     for (;;) {

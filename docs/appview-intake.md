@@ -89,7 +89,18 @@ for that account, before any of its set-aside rows are served again:
 | nothing at that path                  | removes the row; a job or payment authorization is kept for the exchange, as below |
 | a record at that path                 | keeps the row and forgets the delete                                               |
 | no proof, or one that does not verify | keeps the row and asks again on a later look, three times at most                  |
-| the PDS cannot be reached             | changes nothing and restores nothing; the look is retried like any other           |
+| the PDS cannot be asked for it        | removes nothing and retries the look; set-aside rows wait, half an hour at most    |
+
+That last case is a PDS that answers for the account and not for the record:
+a 5xx or a 429 on the proof, or no answer in time. Its answer about the
+account still counts. The account is held as `returning` from then on, which
+ends a deleted account's count towards removal (see "Accounts"). Its rows
+wait while the look is retried, and are served again when the look has no
+retries left or thirty minutes after the PDS said `active`, whichever comes
+first, with or without the proof. The row in question is then served with
+the rest, because nothing has proved it gone. The delete stays remembered,
+and the next look at the account asks again. A look that could not ask is
+not counted towards the three.
 
 This also covers an account that never went inactive: a delete whose proof
 its PDS refused during an outage is asked about again by the next sweep,
@@ -170,10 +181,12 @@ undone. So a deleted account's rows are set aside on the first such answer,
 which already takes them out of every read, and are deleted only when the
 PDS still says so `COCORE_ACCOUNT_DELETE_GRACE_DAYS` later (default 7). Any
 other answer in between starts the count again, and `active` brings the rows
-back. With `0` the second look that agrees deletes them; the first never
-does. A deletion removes the rows the account owns. Records other accounts
-wrote that mention it, such as the exchange's settlements, stay. "Wipe my
-data" does not wait: it removes the rows at once, set-aside ones included.
+back. An `active` answer starts the count again even when the rows have to
+wait for the proof of a delete first. With `0` the second look that agrees
+deletes them; the first never does. A deletion removes the rows the account
+owns. Records other accounts wrote that mention it, such as the exchange's
+settlements, stay. "Wipe my data" does not wait: it removes the rows at
+once, set-aside ones included.
 
 Set-aside accounts are asked again every six hours. That is what catches a
 missed "active again" event, and what deletes a deleted account's rows once
@@ -265,9 +278,11 @@ curl -s https://appview.cocore.dev/xrpc/dev.cocore.admin.pipelineState | jq .int
   account checks that changed the index. `accounts.inactiveAccounts` is how
   many accounts have rows set aside right now, and `accounts.deletedAccounts`
   how many of those are deleted at their PDS and waiting out the grace
-  period. `accounts.dropped` counts checks given up on because the PDS
-  stayed unreachable, with the account's rows left as they were. Each also
-  writes a line naming the account.
+  period. An account that is active again and waiting for the proof of a
+  delete is among the first number for up to half an hour.
+  `accounts.dropped` counts checks given up on because the PDS stayed
+  unreachable, with the account's rows left as they were. Each also writes a
+  line naming the account.
 - `accounts.unprovenDeletes` is how many deletes that could not be proven
   are remembered right now. `accounts.deletesProven` counts the ones whose
   proof was served on a later look, each with a line naming the record that

@@ -129,7 +129,13 @@ function gate(): { opened: Promise<void>; open: () => void } {
 
 /** ALICE's PDS, the intake, the write routes' confirmer, the follower and
  *  the index, wired as the services process wires them in `jetstream` mode. */
-async function harness(repo: SignedRepo, opts: { retryDelaysMs?: number[] } = {}) {
+interface HarnessOpts {
+  retryDelaysMs?: number[];
+  /** The service's own accounts. */
+  exempt?: string[];
+}
+
+async function harness(repo: SignedRepo, opts: HarnessOpts = {}) {
   const store = new Store(":memory:");
   const indexer = new Indexer(store);
   const firehose = new Firehose();
@@ -183,6 +189,7 @@ async function harness(repo: SignedRepo, opts: { retryDelaysMs?: number[] } = {}
     deps: statusDeps,
     proofDeps: proofDeps("follower"),
     retryDelaysMs: opts.retryDelaysMs ?? [],
+    exempt: opts.exempt ?? [],
     recheckMs: 0,
     sweepGapMs: 0,
     now: () => now,
@@ -262,7 +269,7 @@ async function harness(repo: SignedRepo, opts: { retryDelaysMs?: number[] } = {}
 }
 
 /** ALICE with friend records f1..fN in her repo and in the index. */
-async function withFriends(n: number, opts: { retryDelaysMs?: number[] } = {}) {
+async function withFriends(n: number, opts: HarnessOpts = {}) {
   const repo = await makeRepo();
   for (let i = 1; i <= n; i++) await repo.put(FRIEND, `f${i}`, friend(i));
   const h = await harness(repo, opts);
@@ -391,29 +398,6 @@ describe("a record deleted just before its account goes inactive", () => {
     await h.close();
   });
 
-  it("leaves the rows set aside when the proof cannot be had within the retries, for the next look to settle", async () => {
-    const { repo, h } = await withFriends(2);
-    await repo.remove(FRIEND, "f1");
-    h.pds.status = "deactivated";
-    await h.deleted("f1");
-    await h.accountEvent();
-
-    h.pds.status = undefined;
-    h.pds.proofs = "unreachable";
-    await h.accountEvent();
-    expect(h.follower.getStats()).toMatchObject({ restored: 0, dropped: 1, pending: 0 });
-    expect(h.store.inactiveStatus(ALICE)).toBe("deactivated");
-    expect(h.remembered()).toEqual([uriOf("f1")]);
-
-    // The periodic look at set-aside accounts is what comes next.
-    h.pds.proofs = "served";
-    h.follower.recheckInactive();
-    await h.follower.idle();
-    expect(h.store.get(uriOf("f1"))).toBeNull();
-    expect(h.store.get(uriOf("f2"))).not.toBeNull();
-    await h.close();
-  });
-
   it("a job deleted that way is kept for the exchange, like any deleted job", async () => {
     const repo = await makeRepo();
     await repo.put(JOB, "j1", job());
@@ -505,6 +489,242 @@ describe("a record deleted just before its account goes inactive", () => {
     ).toEqual(kept);
     expect(h.store.unprovenDeleteCount()).toBe(0);
     expect(h.follower.getStats()).toMatchObject({ deletesProven: gone.length });
+    await h.close();
+  });
+});
+
+// The account's PDS says it is active, and the proof for a delete remembered
+// for it cannot be asked for (the PDS answers 5xx or 429 for the record, or
+// times out). The answer about the account stands all the same: it ends a
+// deleted account's count towards removal, and the account's rows wait for
+// the proof for a bounded time only.
+describe("an account that is active again while a delete's proof cannot be asked for", () => {
+  const MINUTE = 60 * 1000;
+
+  /** ALICE deleted f1 and her account then went away as `status`. The index
+   *  has set her rows aside and remembers the delete. */
+  async function setAsideWithDelete(status: string, opts: HarnessOpts = {}) {
+    const { repo, h } = await withFriends(2, opts);
+    await repo.remove(FRIEND, "f1");
+    h.pds.status = status;
+    await h.deleted("f1");
+    await h.accountEvent();
+    expect(h.store.get(uriOf("f2"))).toBeNull();
+    expect(h.remembered()).toEqual([uriOf("f1")]);
+    return h;
+  }
+
+  it("is not removed when its PDS says deleted again: the active answer started the count again", async () => {
+    const h = await setAsideWithDelete("gone");
+    expect(h.store.inactiveStatus(ALICE)).toBe("deleted");
+
+    // Day 3: her PDS says she is active, and cannot be asked for the proof.
+    h.advance(3 * DAY);
+    h.pds.status = undefined;
+    h.pds.proofs = "unreachable";
+    await h.accountEvent();
+    expect(h.store.inactiveStatus(ALICE)).not.toBe("deleted");
+    expect(h.follower.getStats().deletedAccounts).toBe(0);
+
+    // Day 7: no such repo again. Seven days after the first such answer,
+    // and four after her PDS said otherwise.
+    h.advance(4 * DAY);
+    h.pds.status = "gone";
+    await h.accountEvent();
+    expect(h.follower.getStats().purged).toBe(0);
+    expect(h.store.inactiveStatus(ALICE)).toBe("deleted");
+    expect(h.store.getEvenIfSetAside(uriOf("f2"))).not.toBeNull();
+
+    // The count runs from day 7.
+    h.advance(7 * DAY - 1);
+    h.follower.recheckInactive();
+    await h.follower.idle();
+    expect(h.follower.getStats().purged).toBe(0);
+    expect(h.store.getEvenIfSetAside(uriOf("f2"))).not.toBeNull();
+
+    h.advance(1);
+    h.follower.recheckInactive();
+    await h.follower.idle();
+    expect(h.follower.getStats().purged).toBe(1);
+    expect(h.store.tracksRepo(ALICE)).toBe(false);
+    await h.close();
+  });
+
+  it("is not removed either when deleted is the next answer while its rows still wait for the proof", async () => {
+    const h = await setAsideWithDelete("gone", { retryDelaysMs: [MINUTE] });
+
+    h.advance(3 * DAY);
+    h.pds.status = undefined;
+    h.pds.proofs = "unreachable";
+    await h.accountEvent();
+    // The look is waiting to be tried again. Nothing of hers is served yet,
+    // and she is no longer held as deleted.
+    expect(h.store.get(uriOf("f2"))).toBeNull();
+    expect(h.store.inactiveStatus(ALICE)).toBe("returning");
+    expect(h.follower.getStats()).toMatchObject({
+      restored: 0,
+      retried: 1,
+      pending: 1,
+      inactiveAccounts: 1,
+      deletedAccounts: 0,
+    });
+
+    h.advance(4 * DAY);
+    h.pds.status = "gone";
+    await h.accountEvent();
+    expect(h.follower.getStats().purged).toBe(0);
+    expect(h.store.inactiveStatus(ALICE)).toBe("deleted");
+    expect(h.store.getEvenIfSetAside(uriOf("f2"))).not.toBeNull();
+
+    h.advance(7 * DAY);
+    h.follower.recheckInactive();
+    await h.follower.idle();
+    expect(h.follower.getStats().purged).toBe(1);
+    await h.close();
+  });
+
+  it("has its rows back as soon as a look has no retries left, and the delete is still asked about", async () => {
+    const h = await setAsideWithDelete("deactivated");
+
+    h.pds.status = undefined;
+    h.pds.proofs = "unreachable";
+    await h.accountEvent();
+
+    expect(h.store.get(uriOf("f2"))).not.toBeNull();
+    expect(h.store.inactiveStatus(ALICE)).toBeNull();
+    expect(h.follower.getStats()).toMatchObject({
+      restored: 1,
+      dropped: 0,
+      pending: 0,
+      inactiveAccounts: 0,
+    });
+    // Nothing proved f1 gone, so it is served with the rest. It is still
+    // remembered, and a look that cannot ask is not counted against it.
+    expect(h.store.get(uriOf("f1"))).not.toBeNull();
+    for (let look = 0; look < 3; look++) {
+      h.advance(DAY);
+      await h.follower.sweep();
+    }
+    expect(h.store.unprovenDeletes(ALICE)).toMatchObject([{ uri: uriOf("f1"), asked: 0 }]);
+    expect(h.store.get(uriOf("f1"))).not.toBeNull();
+    expect(h.store.get(uriOf("f2"))).not.toBeNull();
+
+    // The first look that can ask settles it.
+    h.pds.proofs = "served";
+    await h.follower.sweep();
+    expect(h.store.get(uriOf("f1"))).toBeNull();
+    expect(h.store.get(uriOf("f2"))).not.toBeNull();
+    expect(h.follower.getStats()).toMatchObject({ deletesProven: 1, unprovenDeletes: 0 });
+    await h.close();
+  });
+
+  it("waits for the proof while the look is retried, and no longer", async () => {
+    const h = await setAsideWithDelete("deactivated", { retryDelaysMs: [5, 5] });
+
+    h.pds.status = undefined;
+    h.pds.proofs = "unreachable";
+    await h.accountEvent();
+    expect(h.store.get(uriOf("f2"))).toBeNull();
+    expect(h.store.inactiveStatus(ALICE)).toBe("returning");
+
+    // Both retries fail the same way. Her rows come back all the same.
+    await vi.waitFor(() => expect(h.store.get(uriOf("f2"))).not.toBeNull());
+    await h.follower.idle();
+    expect(h.asked.follower).toBe(3);
+    expect(h.store.inactiveStatus(ALICE)).toBeNull();
+    expect(h.follower.getStats()).toMatchObject({
+      restored: 1,
+      retried: 2,
+      dropped: 0,
+      pending: 0,
+    });
+    expect(h.store.get(uriOf("f1"))).not.toBeNull();
+    expect(h.remembered()).toEqual([uriOf("f1")]);
+    expect(h.lines.join("\n")).toContain("its rows are served again without it");
+    await h.close();
+  });
+
+  it("has its rows back half an hour after its PDS said active, however many retries are left", async () => {
+    const h = await setAsideWithDelete("deactivated", {
+      retryDelaysMs: [MINUTE, MINUTE, MINUTE],
+    });
+    h.pds.status = undefined;
+    h.pds.proofs = "unreachable";
+    await h.accountEvent();
+    expect(h.store.inactiveStatus(ALICE)).toBe("returning");
+
+    // The process stops, and picks the look up again when it starts: a look
+    // that starts over has all its retries again.
+    await h.follower.stop();
+    h.advance(29 * MINUTE);
+    h.follower.start();
+    await h.follower.idle();
+    expect(h.store.get(uriOf("f2"))).toBeNull();
+    expect(h.follower.getStats()).toMatchObject({ restored: 0, pending: 1 });
+
+    await h.follower.stop();
+    h.advance(MINUTE);
+    h.follower.start();
+    await h.follower.idle();
+    expect(h.store.get(uriOf("f2"))).not.toBeNull();
+    expect(h.store.inactiveStatus(ALICE)).toBeNull();
+    expect(h.follower.getStats()).toMatchObject({ restored: 1, pending: 0 });
+    expect(h.remembered()).toEqual([uriOf("f1")]);
+    await h.close();
+  });
+
+  it("has its rows back when the wait ends on an answer that says nothing about the account", async () => {
+    const h = await setAsideWithDelete("deactivated", { retryDelaysMs: [5] });
+    h.pds.status = undefined;
+    h.pds.proofs = "unreachable";
+    await h.accountEvent();
+    expect(h.store.inactiveStatus(ALICE)).toBe("returning");
+
+    // The retry gets an answer the index does not act on. The last answer it
+    // could act on said active.
+    h.pds.status = "throttled";
+    await vi.waitFor(() => expect(h.store.get(uriOf("f2"))).not.toBeNull());
+    await h.follower.idle();
+    expect(h.store.inactiveStatus(ALICE)).toBeNull();
+    expect(h.follower.getStats()).toMatchObject({ restored: 1, unclear: 0, pending: 0 });
+    await h.close();
+  });
+
+  it("stays set aside when its PDS says it is inactive again before the proof could be asked for", async () => {
+    const h = await setAsideWithDelete("deactivated", { retryDelaysMs: [5] });
+    h.pds.status = undefined;
+    h.pds.proofs = "unreachable";
+    await h.accountEvent();
+    expect(h.store.inactiveStatus(ALICE)).toBe("returning");
+
+    h.pds.status = "suspended";
+    await vi.waitFor(() => expect(h.store.inactiveStatus(ALICE)).toBe("suspended"));
+    await h.follower.idle();
+    expect(h.store.get(uriOf("f2"))).toBeNull();
+    expect(h.store.getEvenIfSetAside(uriOf("f1"))).not.toBeNull();
+    expect(h.follower.getStats()).toMatchObject({ restored: 0, pending: 0 });
+    expect(h.remembered()).toEqual([uriOf("f1")]);
+    await h.close();
+  });
+
+  it("is served at once when it is one of the service's own accounts", async () => {
+    // With a retry left, any other account's rows would wait for it.
+    const { repo, h } = await withFriends(2, { exempt: [ALICE], retryDelaysMs: [MINUTE] });
+    // Her rows were set aside before the account was one of the service's
+    // own, with a delete remembered.
+    await repo.remove(FRIEND, "f1");
+    h.store.markRepoInactive(ALICE, "deactivated");
+    h.store.setAsideRows(ALICE, 100);
+    h.store.noteUnprovenDelete({ did: ALICE, collection: FRIEND, rkey: "f1" });
+    expect(h.store.get(uriOf("f2"))).toBeNull();
+
+    h.pds.proofs = "unreachable";
+    await h.accountEvent();
+
+    expect(h.store.get(uriOf("f2"))).not.toBeNull();
+    expect(h.store.inactiveStatus(ALICE)).toBeNull();
+    expect(h.follower.getStats()).toMatchObject({ retried: 0, pending: 0 });
+    expect(h.remembered()).toEqual([uriOf("f1")]);
     await h.close();
   });
 });
