@@ -513,6 +513,10 @@ interface Job {
   key: string;
   timeUs: number;
   attempt: number;
+  /** The repo's last answer to this hint said the opposite of it: for a
+   *  write, another CID or nothing at the path; for a delete, a record
+   *  there. Such a hint is not remembered (see `settle`). */
+  contradicted: boolean;
 }
 
 function isRecordHint(hint: RecordHint | RecordPath): hint is RecordHint {
@@ -541,8 +545,10 @@ export class JetstreamIntake {
   private retryTimers = new Set<ReturnType<typeof setTimeout>>();
   /** Hints being verified or waiting on a retry, by `uri@cid`. */
   private active = new Set<string>();
-  /** Hints recently settled, so a reconnect rewind does not refetch them. */
-  private recent = new Set<string>();
+  /** The key of the hint last settled for each URI, so a reconnect rewind
+   *  does not refetch it. One key for a URI, never a history of them: a
+   *  record can go back to a CID it had before, and that is not a replay. */
+  private recent = new Map<string, string>();
   /** The key of the newest hint in hand for each URI that has one. */
   private latest = new Map<string, string>();
   /** Keys of hints in hand that were seen again while in hand. */
@@ -736,16 +742,21 @@ export class JetstreamIntake {
       return;
     }
     const inHand = this.active.has(key);
-    if (!inHand && this.recent.has(key)) {
+    if (!inHand && this.recent.get(uri) === key) {
       this.tracker.observe(evt.timeUs);
       return;
     }
     // `recent` exists so a reconnect's replay is not fetched twice. It must
-    // not outlive a change of state at the same URI: after a delete, the
-    // same bytes written again carry the same CID and have to be indexed
-    // again; after a write, a second delete has to be acted on again.
-    if (isRecordHint(hint)) this.recent.delete(`${uri}@${DELETE_KEY}`);
-    else this.forgetRecent(uri);
+    // not outlive any other hint for the same URI. After a delete, the same
+    // bytes written again carry the same CID and have to be indexed again.
+    // After a write, a second delete has to be acted on again. And after an
+    // update, an update back to the bytes the record had before carries the
+    // CID it had before, and has to be indexed again.
+    //
+    // The price: a rewind that replays two hints for one URI asks about
+    // both again. That costs requests and cannot put an older version back,
+    // because a hint only ever indexes what the repo holds when it is asked.
+    this.recent.delete(uri);
     // This event is now the newest thing known about the URI. Only the hint
     // that is still the newest when it settles is remembered (see `settle`).
     this.latest.set(uri, key);
@@ -761,7 +772,7 @@ export class JetstreamIntake {
     this.counts.hints += 1;
     this.active.add(key);
     this.tracker.begin(evt.timeUs);
-    const job: Job = { hint, uri, key, timeUs: evt.timeUs, attempt: 0 };
+    const job: Job = { hint, uri, key, timeUs: evt.timeUs, attempt: 0, contradicted: false };
     this.enqueue(job);
   }
 
@@ -773,14 +784,6 @@ export class JetstreamIntake {
       .catch((e: unknown) => {
         console.error(`jetstream-intake: ${job.key} failed: ${(e as Error).message}`);
       });
-  }
-
-  /** Forget every settled hint for one URI. */
-  private forgetRecent(uri: string): void {
-    const prefix = `${uri}@`;
-    for (const key of this.recent) {
-      if (key.startsWith(prefix)) this.recent.delete(key);
-    }
   }
 
   private async process(job: Job): Promise<void> {
@@ -797,6 +800,7 @@ export class JetstreamIntake {
       this.retryOrDrop(job, err);
       return;
     }
+    job.contradicted = outcome.kind === "superseded";
     if (outcome.kind === "verified") {
       this.counts.verified += 1;
       try {
@@ -828,6 +832,7 @@ export class JetstreamIntake {
       this.retryOrDrop(job, err);
       return;
     }
+    job.contradicted = outcome.kind === "superseded";
     if (outcome.kind === "deleted") {
       this.counts.deleted += 1;
       const deletion: RecordDeletion = {
@@ -930,10 +935,18 @@ export class JetstreamIntake {
     // skipped. The same goes for a write that finishes after a delete.
     if (this.latest.get(job.uri) === job.key) {
       this.latest.delete(job.uri);
-      this.recent.add(job.key);
-      if (this.recent.size > RECENT_KEYS_MAX) {
-        const oldest = this.recent.values().next().value;
-        if (oldest !== undefined) this.recent.delete(oldest);
+      // Nor is a hint remembered when the repo contradicted it. It changed
+      // nothing in the index, so the same hint heard again is not known to
+      // be a replay: a delete hint that was false, and then the real delete
+      // of that record, with no write in between to tell them apart.
+      if (!job.contradicted) {
+        // No entry for this URI is left to replace: the hint's own arrival
+        // removed it. So insertion order is the order hints were settled in.
+        this.recent.set(job.uri, job.key);
+        if (this.recent.size > RECENT_KEYS_MAX) {
+          const oldest = this.recent.keys().next().value;
+          if (oldest !== undefined) this.recent.delete(oldest);
+        }
       }
     }
     this.tracker.end(job.timeUs);
