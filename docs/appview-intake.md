@@ -28,7 +28,9 @@ author's DID document, which is the same check the relay path runs on every
 commit. A record is indexed only when that proof verifies, and it is decoded
 from the verified block, so both transports index identical bytes. A
 misbehaving Jetstream can withhold hints. It cannot make the AppView index a
-record its author did not sign.
+record its author did not sign. If the PDS serves no proof at all, nothing is
+indexed and the record's address is remembered (see "A write that could not
+be proven").
 
 ## Deletes
 
@@ -64,8 +66,8 @@ twice more, one and five seconds later, unless the transport has brought the
 row up to date in the meantime. If there is still no proof, or the proof does
 not verify, the index is left as it was, a warning naming the collection and
 repo is logged, the `cocore.mirror.failed` counter goes up, and the transport
-delivers the change as it would for a write made anywhere else. A delete that
-ends that way is remembered, like one the intake could not prove.
+delivers the change as it would for a write made anywhere else. A write or a
+delete that ends that way is remembered, like one the intake could not prove.
 
 ### A delete that could not be proven
 
@@ -102,6 +104,16 @@ the rest, because nothing has proved it gone. The delete stays remembered,
 and the next look at the account asks again. A look that could not ask is
 not counted towards the three.
 
+A request that fails for one remembered delete does not hold up the others:
+the look goes on to the rest and removes what the repo proves gone, so those
+rows do not come back with the account. Once three requests have failed in
+one pass it stops asking, because a PDS that fails that often is unwell or
+limiting requests. A delete whose request fails on every look stays
+remembered, and is asked about each time. A look that is retried asks about
+every remembered delete again, because a row that is not proven gone comes
+back with the account. A delete its PDS would not prove is counted once per
+look, however often the look is retried.
+
 This also covers an account that never went inactive: a delete whose proof
 its PDS refused during an outage is asked about again by the next sweep,
 where it used to stay in the index for good.
@@ -111,6 +123,82 @@ row is removed on proof by anything else, and when the account's rows are
 removed after the grace period or wiped. A PDS that answers a missing record
 with an error never proves a delete: a record deleted there costs three more
 requests and then stays in the index, as it did before.
+
+### A write that could not be proven
+
+A create or an update can end with no answer either way too: the PDS served
+no proof, served one that does not verify, or stayed unreachable past the
+retries. Nothing is indexed, because nothing is without proof. The usual
+reason is the same: an account that has just gone inactive, whose PDS serves
+no record proof for it. Left at that, a record written just before its
+account went inactive would never be indexed, because nothing announces it a
+second time when the account returns.
+
+So the record's address is kept in the database, with the CID the hint
+named. There is one entry per address. Whenever the account's PDS next says
+the account is active, the index asks for the proof of what each remembered
+address holds now:
+
+| The proof shows                       | The index                                                           |
+| ------------------------------------- | ------------------------------------------------------------------- |
+| a record at that path                 | indexes that record, whichever CID the hint named                   |
+| nothing at that path                  | indexes nothing and forgets the address                             |
+| no proof, or one that does not verify | indexes nothing and asks again on a later look, three times at most |
+| the PDS cannot be asked for it        | indexes nothing and retries the look                                |
+
+What is indexed is what the signed repo holds when it is asked, not what the
+hint said. Hints can be heard out of order, after a reconnect for one, and
+this way the order cannot lose a write: a record that was replaced since is
+indexed as its replacement.
+
+A record read this way goes where one the intake proves goes: to the index
+and to everything else that acts on a newly indexed record, so a receipt is
+attempted for settlement like any other.
+
+A write is asked about after the account's set-aside rows are served again,
+and never holds them back: a record that is only late keeps nothing waiting.
+As with deletes, a request that fails for one write does not hold up the
+others, a pass stops asking once three have failed, and a look that could not
+ask is not counted towards the three. A look that is retried asks only about
+the writes that have had no answer yet, so a write is counted once per look.
+When the last retry fails too, the look ends like any other: the answer
+about the account was had and acted on, and the write is asked about on a
+later look. A sweep's look is tried once.
+
+A pass spends 30 seconds on an account's writes, plus the request in hand
+when the time is up. Accounts are looked at one at a time, so after that the
+accounts waiting behind it have their turn, and then the rest of its writes
+are asked about. News about the account itself, an account event, does not
+wait for a retry or for the rest of its writes: it is looked at next, as a
+look of its own.
+
+An answer settles an entry only if no hint for the address was heard while
+the answer was on its way. The write such a hint is about may be newer than
+the answer, even when it is of the same bytes, so the entry stays and is
+asked about on the next look.
+
+This also covers an account that never went inactive: a write whose proof
+its PDS refused during an outage is indexed by the next sweep, where it used
+to be lost. An account that has a remembered write and no rows left in the
+index is not part of a sweep, and is asked about every six hours with the
+set-aside accounts.
+
+There is no row to tie such an entry to, so the list is bounded another way:
+
+- An address is kept only for an account the index already holds rows for.
+- At most 200 are kept for one account. Past that the hint is dropped, as
+  every such hint was before, and a line says so once for the account.
+- For an account that is not set aside, an entry is kept for seven days. One
+  that is still unsettled by then is one whose PDS gave no usable answer all
+  that time: it could not be reached, gave no status the index acts on, or
+  failed the proof request every time. It is dropped, and a line says how
+  many were. A hint that names another CID for the address starts the seven
+  days again. An entry for a set-aside account waits for the account, and
+  its seven days start when the account's rows are served again.
+
+An entry also goes when the write it names is proven and indexed by anything
+else, and when the account's rows are removed after the grace period or
+wiped.
 
 ### What the exchange still reads after a delete
 
@@ -173,6 +261,8 @@ whole repo, so those rows are set aside rather than deleted and come back
 when the PDS says `active`. Records that arrive for a set-aside account are
 set aside too. A record the account deleted just before it went inactive
 does not come back with the rest: see "A delete that could not be proven".
+One it wrote just before it went inactive is indexed once it is back: see "A
+write that could not be proven".
 
 No answer deletes anything by itself. A PDS that was restored from an old
 backup, or that answers for the wrong instance, says it has no such repo
@@ -188,9 +278,11 @@ owns. Records other accounts wrote that mention it, such as the exchange's
 settlements, stay. "Wipe my data" does not wait: it removes the rows at
 once, set-aside ones included.
 
-Set-aside accounts are asked again every six hours. That is what catches a
-missed "active again" event, and what deletes a deleted account's rows once
-the grace period is over. The time of the last such look is stored, and a
+Set-aside accounts are asked again every six hours, and so are accounts with
+a write still to be proven and no rows left in the index. That is what
+catches a missed "active again" event, what deletes a deleted account's rows
+once the grace period is over, and what drops a remembered write after seven
+days. The time of the last such look is stored, and a
 process looks one minute after boot whether one is due, so an AppView that
 is redeployed every few hours still gets to it.
 
@@ -254,8 +346,9 @@ curl -s https://appview.cocore.dev/xrpc/dev.cocore.admin.pipelineState | jq .int
 - `jetstream.verified` counts records indexed (or, in shadow mode, that would
   have been).
 - `jetstream.superseded` counts hints whose record was updated or deleted
-  before the proof was fetched, and delete hints for a path that holds a
-  record again. Small numbers are normal.
+  before the proof was fetched, record hints whose PDS served no proof at
+  all, and delete hints for a path that holds a record again. Small numbers
+  are normal.
 - `jetstream.deleted` counts delete hints that removed a record from the
   index (or, in shadow mode, that would have).
 - `jetstream.unproven` counts delete hints that removed nothing because the
@@ -266,7 +359,7 @@ curl -s https://appview.cocore.dev/xrpc/dev.cocore.admin.pipelineState | jq .int
   record was not indexed, or a deleted one not removed: a proof that did not
   verify, a PDS that stayed unreachable for about 23 minutes, or a stored
   cursor older than the instance retains. Each also writes an error line
-  naming the record.
+  naming the record. The first two are remembered to be asked about again.
 - `compare` (shadow mode only) counts records both transports delivered
   (`matched`) and records only one delivered (`onlyRelay`, `onlyJetstream`),
   with the most recent mismatches listed. `compare.superseded` counts
@@ -289,6 +382,13 @@ curl -s https://appview.cocore.dev/xrpc/dev.cocore.admin.pipelineState | jq .int
   was removed. `accounts.deletesGivenUp` counts the ones still unproven after
   three more asks; each also writes a line, and a steady count is a PDS that
   cannot prove a record gone.
+- `accounts.unprovenWrites` is how many writes that could not be proven are
+  remembered right now. `accounts.writesProven` counts the ones whose address
+  held a record on a later look, each with a line naming the record that was
+  sent on to be indexed. `accounts.writesGivenUp` counts the ones still
+  unproven after three more asks, each with a line, and the ones dropped
+  after seven days, with one line for the lot. Those records are not
+  indexed.
 - `accounts.ownAccountAlarms` should be zero. Anything else means a PDS
   said one of the service's own accounts is inactive or deleted. Nothing
   was changed; look at that account.

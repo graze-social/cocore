@@ -16,7 +16,14 @@
 // of dropping. Those tests drive the intake through a fake socket.
 
 import { Secp256k1Keypair } from "@atproto/crypto";
-import { MemoryBlockstore, Repo, WriteOpAction, getRecords } from "@atproto/repo";
+import {
+  MemoryBlockstore,
+  Repo,
+  WriteOpAction,
+  blocksToCarFile,
+  getRecords,
+  readCarWithRoot,
+} from "@atproto/repo";
 import { Firehose, type IndexedRecord, type RecordDeletion } from "@cocore/sdk";
 import { describe, expect, it, vi } from "vitest";
 
@@ -28,12 +35,14 @@ import {
   buildSubscribeUrl,
   fetchVerifiedDeletion,
   fetchVerifiedRecord,
+  fetchVerifiedRecordAt,
   isPublicHttpsOrigin,
   parseJetstreamEvent,
   type IntakeDeps,
   type RecordHint,
   type SocketFactory,
   type SocketHandlers,
+  type UnprovenWrite,
 } from "./jetstream-intake.ts";
 
 const DID = "did:plc:testprovider0000000000000";
@@ -75,8 +84,14 @@ async function makeRepo(did = DID) {
     if (!cid) throw new Error(`no record at ${rkey}`);
     return cid.toString();
   };
-  const proof = (rkey: string) =>
-    collect(getRecords(storage, repo.cid, [{ collection: RECEIPT, rkey }]));
+  const proof = (...rkeys: string[]) =>
+    collect(
+      getRecords(
+        storage,
+        repo.cid,
+        rkeys.map((rkey) => ({ collection: RECEIPT, rkey })),
+      ),
+    );
   const update = async (rkey: string, record: Record<string, unknown>) => {
     repo = await repo.applyWrites(
       { action: WriteOpAction.Update, collection: RECEIPT, rkey, record },
@@ -232,7 +247,7 @@ describe("fetchVerifiedRecord", () => {
     expect(outcome.kind).toBe("superseded");
   });
 
-  it("treats a PDS that has no such record as superseded", async () => {
+  it("leaves a hint unproven when the PDS serves no proof: that says nothing about the repo", async () => {
     const repo = await makeRepo();
     const deps = depsFor(repo.signingKey, async () => null);
     const outcome = await fetchVerifiedRecord(deps, {
@@ -241,7 +256,9 @@ describe("fetchVerifiedRecord", () => {
       rkey: "r1",
       cid: await repo.cidOf("r1"),
     });
-    expect(outcome.kind).toBe("superseded");
+    // Not "superseded": the repo holds exactly this record. The PDS would
+    // not say so, which is what it does for an account that is inactive.
+    expect(outcome.kind).toBe("unproven");
   });
 
   it("rejects bytes that are not a CAR at all", async () => {
@@ -341,6 +358,164 @@ describe("fetchVerifiedDeletion", () => {
     });
 
     await expect(fetchVerifiedDeletion(deps, PATH)).rejects.toThrow("503");
+  });
+});
+
+describe("fetchVerifiedRecordAt", () => {
+  const PATH = { did: DID, collection: RECEIPT, rkey: "r1" };
+
+  it("reads the record the author's signed repo holds at the path, and its CID", async () => {
+    const repo = await makeRepo();
+    const deps = depsFor(repo.signingKey, () => repo.proof("r1"));
+
+    const outcome = await fetchVerifiedRecordAt(deps, PATH);
+
+    expect(outcome.kind).toBe("verified");
+    if (outcome.kind !== "verified") return;
+    expect(outcome.record).toMatchObject({
+      uri: `at://${DID}/${RECEIPT}/r1`,
+      cid: await repo.cidOf("r1"),
+      collection: RECEIPT,
+      repo: DID,
+      rkey: "r1",
+    });
+    // Decoded as a hinted record is: bytes come back as bytes.
+    const body = outcome.record.body as typeof repo.body;
+    expect(body.tokens).toEqual({ in: 3, out: 5 });
+    expect([...body.sig]).toEqual([1, 2, 3, 4]);
+    expect(deps.resolves).toEqual([false]);
+  });
+
+  it("reads what the path holds now, whatever was there before", async () => {
+    const repo = await makeRepo();
+    const before = await repo.cidOf("r1");
+    await repo.update("r1", { ...repo.body, model: "changed" });
+    const deps = depsFor(repo.signingKey, () => repo.proof("r1"));
+
+    const outcome = await fetchVerifiedRecordAt(deps, PATH);
+
+    expect(outcome.kind).toBe("verified");
+    if (outcome.kind !== "verified") return;
+    expect(outcome.record.cid).toBe(await repo.cidOf("r1"));
+    expect(outcome.record.cid).not.toBe(before);
+    expect((outcome.record.body as typeof repo.body).model).toBe("changed");
+  });
+
+  it("takes the record at the path, not another record the proof also carries", async () => {
+    const repo = await makeRepo();
+    await repo.create("r2", { ...repo.body, model: "the other one" });
+    // One CAR that proves both paths: both record blocks are in it.
+    const deps = depsFor(repo.signingKey, () => repo.proof("r2", "r1"));
+
+    const first = await fetchVerifiedRecordAt(deps, PATH);
+    const second = await fetchVerifiedRecordAt(deps, { ...PATH, rkey: "r2" });
+
+    expect(first.kind === "verified" && (first.record.body as typeof repo.body).model).toBe("stub");
+    expect(first.kind === "verified" && first.record.cid).toBe(await repo.cidOf("r1"));
+    expect(second.kind === "verified" && second.record.cid).toBe(await repo.cidOf("r2"));
+    expect(second.kind === "verified" && (second.record.body as typeof repo.body).model).toBe(
+      "the other one",
+    );
+  });
+
+  it("says the path is empty when the signed repo holds nothing there", async () => {
+    const repo = await makeRepo();
+    await repo.create("r2", { ...repo.body, model: "the other one" });
+    await repo.remove("r1");
+    // The other record's block is in the proof. It is not at this path.
+    const deps = depsFor(repo.signingKey, () => repo.proof("r1", "r2"));
+
+    expect(await fetchVerifiedRecordAt(deps, PATH)).toEqual({ kind: "absent" });
+  });
+
+  it("learns nothing when the PDS serves no proof", async () => {
+    const repo = await makeRepo();
+    const deps = depsFor(repo.signingKey, async () => null);
+
+    expect(await fetchVerifiedRecordAt(deps, PATH)).toEqual({ kind: "unproven" });
+  });
+
+  it("rejects a proof that says what the path holds and does not carry it", async () => {
+    const repo = await makeRepo();
+    const deps = depsFor(repo.signingKey, async () => {
+      // The signed commit and its tree, without the record's own block.
+      const { root, blocks } = await readCarWithRoot(await repo.proof("r1"));
+      const held = await repo.cidOf("r1");
+      const record = blocks.entries().find((entry) => entry.cid.toString() === held);
+      if (!record) throw new Error("the proof carries no record block");
+      blocks.delete(record.cid);
+      return blocksToCarFile(root, blocks);
+    });
+
+    const outcome = await fetchVerifiedRecordAt(deps, PATH);
+
+    // A proof that cannot be checked is a bad proof, not a passing failure
+    // to be retried for as long as the PDS serves it.
+    expect(outcome.kind).toBe("rejected");
+    expect(deps.resolves).toEqual([false, true]);
+  });
+
+  it("rejects a proof signed by a key that is not in the author's DID document", async () => {
+    const repo = await makeRepo();
+    const stranger = await Secp256k1Keypair.create();
+    const deps = depsFor(stranger.did(), () => repo.proof("r1"));
+
+    const outcome = await fetchVerifiedRecordAt(deps, PATH);
+
+    expect(outcome.kind).toBe("rejected");
+    // It re-resolved the DID document once before giving up.
+    expect(deps.resolves).toEqual([false, true]);
+  });
+
+  it("reads the record once a forced re-resolve returns the rotated key", async () => {
+    const repo = await makeRepo();
+    const stale = await Secp256k1Keypair.create();
+    const deps = depsFor(repo.signingKey, () => repo.proof("r1"));
+    deps.resolveIdentity = async (_did, forceRefresh) => {
+      deps.resolves.push(forceRefresh === true);
+      return { pds: PDS, signingKey: forceRefresh ? repo.signingKey : stale.did() };
+    };
+
+    const outcome = await fetchVerifiedRecordAt(deps, PATH);
+
+    expect(outcome.kind).toBe("verified");
+    expect(deps.resolves).toEqual([false, true]);
+  });
+
+  it("rejects a validly signed proof from someone else's repo", async () => {
+    const attacker = await makeRepo("did:plc:attacker000000000000000000");
+    const deps = depsFor(attacker.signingKey, () => attacker.proof("r1"));
+
+    expect((await fetchVerifiedRecordAt(deps, PATH)).kind).toBe("rejected");
+  });
+
+  it("rejects a proof of an empty path from someone else's repo, or signed by a stranger", async () => {
+    const attacker = await makeRepo("did:plc:attacker000000000000000000");
+    await attacker.remove("r1");
+    const theirs = depsFor(attacker.signingKey, () => attacker.proof("r1"));
+    const repo = await makeRepo();
+    await repo.remove("r1");
+    const stranger = await Secp256k1Keypair.create();
+    const unsigned = depsFor(stranger.did(), () => repo.proof("r1"));
+
+    expect((await fetchVerifiedRecordAt(theirs, PATH)).kind).toBe("rejected");
+    expect((await fetchVerifiedRecordAt(unsigned, PATH)).kind).toBe("rejected");
+  });
+
+  it("rejects bytes that are not a CAR at all", async () => {
+    const repo = await makeRepo();
+    const deps = depsFor(repo.signingKey, async () => new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7]));
+
+    expect((await fetchVerifiedRecordAt(deps, PATH)).kind).toBe("rejected");
+  });
+
+  it("throws on a transient failure so the caller can retry", async () => {
+    const repo = await makeRepo();
+    const deps = depsFor(repo.signingKey, async () => {
+      throw new Error("getRecord 503 from pds.example.com");
+    });
+
+    await expect(fetchVerifiedRecordAt(deps, PATH)).rejects.toThrow("503");
   });
 });
 
@@ -510,11 +685,18 @@ async function harness(opts: { shadow?: boolean; retryDelaysMs?: number[] } = {}
   const reported: IndexedRecord[] = [];
   const skipped: string[] = [];
   const unproven: RecordDeletion[] = [];
+  const unprovenWrites: UnprovenWrite[] = [];
   const cursors: number[] = [];
   const intake = new JetstreamIntake({
     services: ["wss://a.example/subscribe", "wss://b.example/subscribe"],
     // As the services process wires it: nothing is remembered in shadow mode.
-    ...(opts.shadow ? {} : { out, onUnprovenDelete: (del) => unproven.push(del) }),
+    ...(opts.shadow
+      ? {}
+      : {
+          out,
+          onUnprovenDelete: (del) => unproven.push(del),
+          onUnprovenWrite: (write) => unprovenWrites.push(write),
+        }),
     onRecord: (rec) => reported.push(rec),
     onSkipped: (rec, reason) => skipped.push(`${reason} ${rec.uri}`),
     initialCursor: T0,
@@ -539,6 +721,7 @@ async function harness(opts: { shadow?: boolean; retryDelaysMs?: number[] } = {}
     reported,
     skipped,
     unproven,
+    unprovenWrites,
     cursors,
     intake,
     push,
@@ -781,6 +964,118 @@ describe("JetstreamIntake", () => {
     } finally {
       logged.mockRestore();
     }
+    await h.intake.stop();
+  });
+
+  it("indexes nothing, and passes the hint on, when the PDS serves no proof of a record", async () => {
+    const h = await harness();
+    h.deps.fetchRecordProof = async () => null;
+    h.push(commitFrame(h.hint, T0 + 100));
+    await h.intake.idle();
+
+    expect(h.dispatched).toHaveLength(0);
+    // Counted and reported as it always was. What is new is that the
+    // question is kept.
+    expect(h.intake.getStats()).toMatchObject({ superseded: 1, unproven: 0, pending: 0 });
+    expect(h.skipped).toEqual([`superseded ${URI}`]);
+    expect(h.unprovenWrites).toEqual([
+      { uri: URI, cid: h.hint.cid, collection: RECEIPT, repo: DID, rkey: "r1" },
+    ]);
+    expect(h.unproven).toEqual([]);
+    await h.intake.stop();
+  });
+
+  it("passes on a record hint whose proof does not verify, and indexes nothing", async () => {
+    const h = await harness();
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const stranger = await Secp256k1Keypair.create();
+      h.deps.resolveIdentity = async () => ({ pds: PDS, signingKey: stranger.did() });
+      h.push(commitFrame(h.hint, T0 + 100));
+      await h.intake.idle();
+
+      expect(h.dispatched).toHaveLength(0);
+      expect(h.intake.getStats()).toMatchObject({ rejected: 1, pending: 0 });
+      expect(h.unprovenWrites.map((w) => `${w.uri} ${w.cid}`)).toEqual([`${URI} ${h.hint.cid}`]);
+    } finally {
+      logged.mockRestore();
+    }
+    await h.intake.stop();
+  });
+
+  it("passes on a record hint it gave up on because the PDS stayed unreachable", async () => {
+    const h = await harness({ retryDelaysMs: [5, 5] });
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      h.deps.fetchRecordProof = async () => {
+        throw new Error("getRecord 503");
+      };
+      h.push(commitFrame(h.hint, T0 + 100));
+      await waitFor(() => h.intake.getStats().dropped === 1);
+
+      expect(h.dispatched).toHaveLength(0);
+      expect(h.unprovenWrites.map((w) => `${w.uri} ${w.cid}`)).toEqual([`${URI} ${h.hint.cid}`]);
+    } finally {
+      logged.mockRestore();
+    }
+    await h.intake.stop();
+  });
+
+  it("passes nothing on for a record it indexed, or for one its repo has replaced", async () => {
+    const h = await harness();
+    const oldCid = h.hint.cid;
+    await h.repo.update("r1", { ...h.repo.body, model: "changed" });
+    // The proof shows another CID at that path: the repo has answered.
+    h.push(commitFrame({ ...h.hint, cid: oldCid }, T0 + 100));
+    await h.intake.idle();
+    h.push(commitFrame({ ...h.hint, cid: await h.repo.cidOf("r1") }, T0 + 200, "update"));
+    await h.intake.idle();
+
+    expect(h.intake.getStats()).toMatchObject({ verified: 1, superseded: 1 });
+    expect(h.unprovenWrites).toEqual([]);
+    await h.intake.stop();
+  });
+
+  it("passes on only the newest hint for a record when an older one is answered late", async () => {
+    const h = await harness();
+    const first = h.hint.cid;
+    // The PDS serves no proof of anything. Its answer about the first write
+    // is held back until a second write of the same record has been heard.
+    const answer = gate();
+    let calls = 0;
+    h.deps.fetchRecordProof = async () => {
+      calls += 1;
+      if (calls === 1) await answer.opened;
+      return null;
+    };
+    h.push(commitFrame(h.hint, T0 + 100));
+    await waitFor(() => calls === 1);
+
+    await h.repo.update("r1", { ...h.repo.body, model: "changed" });
+    const second = await h.repo.cidOf("r1");
+    h.push(commitFrame({ ...h.hint, cid: second }, T0 + 200, "update"));
+    answer.open();
+    await h.intake.idle();
+
+    // Both ended with nothing proven. Only the second is passed on: it is
+    // the newest thing known about the path. Asked about later, the first
+    // one's CID would be found replaced, and had it been passed on last the
+    // write that replaced it would have been forgotten for it.
+    expect(h.intake.getStats()).toMatchObject({ superseded: 2, pending: 0 });
+    expect(first).not.toBe(second);
+    expect(h.unprovenWrites.map((w) => w.cid)).toEqual([second]);
+    await h.intake.stop();
+  });
+
+  it("in shadow mode remembers nothing about a record it could not prove", async () => {
+    const h = await harness({ shadow: true });
+    h.deps.fetchRecordProof = async () => null;
+    h.push(commitFrame(h.hint, T0 + 100));
+    await h.intake.idle();
+
+    expect(h.intake.getStats()).toMatchObject({ superseded: 1 });
+    expect(h.skipped).toEqual([`superseded ${URI}`]);
+    expect(h.unprovenWrites).toEqual([]);
     await h.intake.stop();
   });
 

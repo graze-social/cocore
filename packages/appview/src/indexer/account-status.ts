@@ -79,6 +79,21 @@
 // account its PDS says is active is not kept hidden for want of a proof
 // about one of its records. The delete stays remembered, and the next look
 // asks again.
+//
+// Writes that could not be proven are settled here as well. A record is
+// indexed only on a signed proof that its repo holds it, and a PDS that
+// serves no proof of a delete for an inactive account serves none of a
+// write either. So a record written just before its account went inactive
+// is not indexed when the index hears of it, and nothing announces it a
+// second time when the account returns. The index remembers the path of
+// such a write (`unproven_writes` in store.ts). Whenever the account's PDS
+// says `active`, the proof of what each remembered path holds is asked for,
+// and a record the signed commit shows there is sent on to be indexed,
+// exactly as on the intake. What is indexed is what the repo holds now, so
+// the order the hints were heard in does not matter. That is done after the
+// account's rows are served again, not before: a record that is only late
+// keeps nothing waiting. One look gives an account's writes a limited time
+// and then lets the other accounts go first.
 
 import { IdResolver } from "@atproto/identity";
 import { makeRuntime, metrics, record, type O11yRuntime } from "@cocore/o11y";
@@ -89,10 +104,12 @@ import type { Store } from "../store.ts";
 import {
   defaultIntakeDeps,
   fetchVerifiedDeletion,
+  fetchVerifiedRecordAt,
   isPublicHttpsOrigin,
   type DeletionOutcome,
   type IntakeDeps,
   type RecordPath,
+  type PathOutcome,
 } from "./jetstream-intake.ts";
 
 const runtime: O11yRuntime = makeRuntime({ serviceName: "cocore-appview" });
@@ -144,14 +161,43 @@ const DEFAULT_SWEEP_GAP_MS = 250;
 /** Store key for when the last sweep finished (unix ms). Kept in the store
  *  so a restart does not start another one. */
 const SWEEP_FINISHED_KEY = "account_sweep_finished_ms";
-/** How many times the proof for a remembered delete is asked for again
- *  while the account's PDS says the account is active and still serves no
- *  usable proof. A reference PDS answers the first of them. One that answers
- *  a missing record with an error never will, and without a limit every
- *  record deleted there would cost a request on every look at its account,
- *  for good. After the last one the delete is forgotten and the row stays,
- *  which is what happened to every such delete before they were remembered. */
-const UNPROVEN_DELETE_ASKS = 3;
+/** How many times the proof for a remembered delete or write is asked for
+ *  again while the account's PDS says the account is active and still serves
+ *  no usable proof. A reference PDS answers the first of them. One that
+ *  answers a missing record with an error never will, and without a limit
+ *  every record deleted there would cost a request on every look at its
+ *  account, for good. After the last one the delete is forgotten and the row
+ *  stays, or the write is forgotten and is not indexed, which is what
+ *  happened to every one of them before they were remembered. */
+const UNPROVEN_ASKS = 3;
+
+/** How many proof requests may fail in one pass over an account's remembered
+ *  deletes, or its remembered writes, before the pass stops asking. One that
+ *  fails is passed over, so the ones after it do not wait behind it. A few
+ *  failing in one pass is a PDS that is unwell or is limiting requests, and
+ *  the rest would only fail one by one. */
+const UNANSWERED_PER_PASS = 3;
+
+/** The error a pass ends with when some of its proof requests failed. */
+function unansweredProofs(failed: unknown[]): Error {
+  const first = failed[0];
+  const message = first instanceof Error ? first.message : String(first);
+  if (failed.length === 1) return first instanceof Error ? first : new Error(message);
+  return new Error(`${failed.length} proof requests failed, the first with: ${message}`);
+}
+
+/** How long one pass spends on an account's remembered writes before it
+ *  lets the checks queued behind it go first. Checks run one at a time, so a
+ *  PDS that answers each request slowly would otherwise keep every other
+ *  account's set-aside or return waiting. The rest are asked about in a
+ *  further pass of the same look. */
+const WRITES_PASS_MS = 30_000;
+/** How long a write stays remembered for an account whose rows are served.
+ *  Such an account is asked about on every sweep, so a write that is still
+ *  unsettled after this long is one whose PDS gave no usable answer all that
+ *  time: unreachable, no status the index acts on, or a proof request that
+ *  fails every time. It is then dropped, as every such write once was. */
+const UNPROVEN_WRITE_KEEP_MS = 7 * 24 * 60 * 60 * 1000;
 /** A proof is the repo as it was when the PDS answered. If the row was
  *  written, removed or reported deleted again while the answer was on its
  *  way, the answer is asked for afresh, this many times at most per look. */
@@ -315,6 +361,11 @@ export interface AccountFollowerOpts {
    *  proven when the index heard of them. Defaults to the intake's own:
    *  the DID document, then the account's PDS. */
   proofDeps?: IntakeDeps;
+  /** Where a remembered write goes once its repo proves it: the Firehose
+   *  the intake dispatches into, so the index and everything else that acts
+   *  on a newly proven record act on this one. Without it remembered writes
+   *  are left as they are. */
+  out?: CocoreFirehose;
   retryDelaysMs?: readonly number[];
   batchRows?: number;
   /** Interval between re-checks of every set-aside account. 0 turns the
@@ -371,12 +422,21 @@ export interface AccountFollowerStats {
   /** Remembered deletes given up on: the account's PDS said it was active
    *  and still served no usable proof, look after look. The row stays. */
   deletesGivenUp: number;
+  /** Remembered writes whose proof was served on a later look: the record
+   *  the author's repo holds at that path was sent on to be indexed. */
+  writesProven: number;
+  /** Remembered writes given up on: the account's PDS said it was active
+   *  and still served no usable proof, look after look, or gave no usable
+   *  answer for as long as a write stays remembered. Nothing is indexed. */
+  writesGivenUp: number;
   /** Checks queued, running or waiting on a retry. */
   pending: number;
   /** Deletes the index heard of and could not prove, remembered right now
    *  for all accounts. Each is asked about again when its account's PDS
    *  says the account is active. */
   unprovenDeletes: number;
+  /** The same for writes: heard of, not proven, and so not indexed. */
+  unprovenWrites: number;
   /** Accounts whose rows are set aside right now. */
   inactiveAccounts: number;
   /** Those of them whose PDS says they are deleted: their rows are removed
@@ -407,6 +467,28 @@ interface Check {
   /** Asked by a sweep, and no event about the account has arrived since.
    *  Such a check is tried once: the next sweep is its retry. */
   sweep: boolean;
+  /** The remembered writes that have had an answer in this look. A look
+   *  can take several passes (a retry after a request that failed, or a
+   *  further pass when the time for writes ran out), and a write is asked
+   *  about once per look. News about the account starts a new look. */
+  turns?: Set<string>;
+  /** The remembered deletes that were counted towards giving up in this
+   *  look. A delete is asked about on every pass, because its row comes
+   *  back with the account if it is not proven gone, and is counted once
+   *  per look. */
+  counted?: Set<string>;
+  /** An `active` answer was applied by an earlier pass of this look, which
+   *  then went on to another pass for the account's writes. That pass has
+   *  no deletes to ask about, and applies the answer again without counting
+   *  it again. */
+  applied?: boolean;
+}
+
+/** News about the account: what earlier passes did no longer counts. */
+function newLook(check: Check): void {
+  check.applied = false;
+  check.turns = undefined;
+  check.counted = undefined;
 }
 
 function span(ms: number): string {
@@ -419,6 +501,7 @@ export class AccountFollower {
   private store: Store;
   private deps: AccountStatusDeps;
   private proofDeps: IntakeDeps;
+  private out: CocoreFirehose | undefined;
   private retryDelays: readonly number[];
   private batchRows: number;
   private recheckMs: number;
@@ -458,12 +541,15 @@ export class AccountFollower {
     dropped: 0,
     deletesProven: 0,
     deletesGivenUp: 0,
+    writesProven: 0,
+    writesGivenUp: 0,
   };
 
   constructor(opts: AccountFollowerOpts) {
     this.store = opts.store;
     this.deps = opts.deps ?? defaultAccountStatusDeps();
     this.proofDeps = opts.proofDeps ?? defaultIntakeDeps();
+    this.out = opts.out;
     this.retryDelays = opts.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS;
     this.batchRows = Math.max(1, opts.batchRows ?? DEFAULT_BATCH_ROWS);
     this.recheckMs = Math.max(0, opts.recheckMs ?? DEFAULT_RECHECK_MS);
@@ -555,9 +641,23 @@ export class AccountFollower {
     });
   }
 
-  /** Ask again about every account whose rows are set aside. */
+  /** Ask again about every account whose rows are set aside. Also about an
+   *  account with a write still to be proven and no served row, which no
+   *  sweep reaches; one with served rows is asked about by the sweep. Writes
+   *  that have been remembered too long are dropped first. */
   recheckInactive(): void {
-    for (const did of this.store.inactiveRepos()) this.hint(did);
+    const dropped = this.store.dropStaleUnprovenWrites(this.now() - UNPROVEN_WRITE_KEEP_MS);
+    if (dropped > 0) {
+      this.counts.writesGivenUp += dropped;
+      this.log(
+        `accounts: stopped remembering ${dropped} unproven writes after ${span(UNPROVEN_WRITE_KEEP_MS)}: their accounts' PDSes gave no usable answer in that time, and the records are not indexed`,
+      );
+    }
+    const dids = new Set([
+      ...this.store.inactiveRepos(),
+      ...this.store.unservedReposWithUnprovenWrites(),
+    ]);
+    for (const did of dids) this.hint(did);
   }
 
   /** Run `recheckInactive` unless one ran within the last `recheckMs`, in
@@ -602,6 +702,7 @@ export class AccountFollower {
       ...this.counts,
       pending: this.checks.size,
       unprovenDeletes: this.store.unprovenDeleteCount(),
+      unprovenWrites: this.store.unprovenWriteCount(),
       inactiveAccounts: this.store.inactiveRepos().length,
       deletedAccounts: this.store.inactiveRepos("deleted").length,
       lastRecheckAt: rechecked > 0 ? new Date(rechecked).toISOString() : null,
@@ -692,6 +793,7 @@ export class AccountFollower {
       clearTimeout(existing.timer);
       existing.timer = undefined;
       existing.attempt = 0;
+      newLook(existing);
       this.enqueue(did, existing);
       return;
     }
@@ -713,10 +815,20 @@ export class AccountFollower {
     if (this.stopped) return;
     check.again = false;
     let standing: AccountStanding;
+    // Whether the PDS itself has just said the account is active, which is
+    // when it serves record proofs.
+    let saidActive = false;
     try {
-      standing = await this.look(did);
+      standing = await this.look(did, check);
+      saidActive = standing.kind === "active";
     } catch (err) {
       if (this.stopped) return;
+      if (check.applied) {
+        // A further pass of a look whose answer was had and acted on. Only
+        // its writes were left, and they are what this failure keeps back.
+        this.writesNotAsked(did, check, err);
+        return;
+      }
       if (!this.returnIsDue(did, check)) {
         if (check.sweep) this.leaveForNextSweep(did, err);
         else this.retryOrDrop(did, check, err);
@@ -734,7 +846,7 @@ export class AccountFollower {
     // still queued in the store for the next start.
     if (this.stopped) return;
     try {
-      await this.apply(did, standing);
+      await this.apply(did, standing, check.applied === true);
     } catch (err) {
       // A store failure. The check stays queued in the store for the next
       // start; do not spin on it here.
@@ -742,7 +854,40 @@ export class AccountFollower {
       this.checks.delete(did);
       return;
     }
+    // Its PDS serves record proofs, so the writes it would not prove earlier
+    // are asked about again. After `apply`, not before it: the account's
+    // rows do not wait for a record that is only late. Not on an `active`
+    // the PDS did not give just now: nothing says it serves proofs.
+    let more = false;
+    if (saidActive) {
+      try {
+        more = (await this.settleWrites(did, check)) === "out of time";
+      } catch (err) {
+        if (this.stopped) return;
+        this.writesNotAsked(did, check, err);
+        return;
+      }
+      // Stopped part of the way through: the check stays queued in the
+      // store, and the next start asks about the rest.
+      if (this.stopped) return;
+    }
+    this.end(did, check, more);
+  }
+
+  /** A pass has done what it could. Start the look over if news arrived
+   *  meanwhile, go on to a further pass if this one ran out of time for the
+   *  account's writes, and otherwise the look is over. */
+  private end(did: string, check: Check, more: boolean): void {
     if (check.again && !this.stopped) {
+      // News about the account comes before the rest of its writes.
+      newLook(check);
+      this.enqueue(did, check);
+      return;
+    }
+    if (more) {
+      // The checks queued behind this one go first, and the rest of the
+      // account's writes are asked about after them.
+      check.applied = true;
       this.enqueue(did, check);
       return;
     }
@@ -751,13 +896,43 @@ export class AccountFollower {
     if (!check.sweep) this.store.clearAccountCheck(did);
   }
 
+  /** The account's status was had and acted on, and the proof for a write
+   *  remembered for it could not be asked for. That is not a look that
+   *  failed. News about the account is looked at now, not when a retry for
+   *  a write comes round. Otherwise the look is tried again while it has
+   *  attempts left, and then ends like any other, with the write asked
+   *  about on a later one. */
+  private writesNotAsked(did: string, check: Check, err: unknown): void {
+    if (check.again) {
+      this.end(did, check, false);
+      return;
+    }
+    const message = err instanceof Error ? err.message : String(err);
+    // A sweep's check is tried once.
+    const delay = check.sweep ? undefined : this.retryDelays[check.attempt];
+    if (delay === undefined) {
+      this.log(
+        `accounts: the proof for a write remembered for ${did} could not be asked for (${message}); it is asked about on a later look`,
+      );
+      this.end(did, check, false);
+      return;
+    }
+    check.attempt += 1;
+    check.applied = true;
+    this.counts.retried += 1;
+    check.timer = setTimeout(() => {
+      check.timer = undefined;
+      this.enqueue(did, check);
+    }, delay);
+  }
+
   /** Ask the account's PDS how the account stands and, if it is active, for
    *  the proof of every delete remembered for it: an active account's PDS
    *  serves its record proofs, and they are asked for before `apply` brings
    *  any set-aside row back. Throws when the DID document or the PDS cannot
    *  be asked right now. If it was a proof that could not be asked for, the
    *  answer about the account is kept first (see `holdAsReturning`). */
-  private async look(did: string): Promise<AccountStanding> {
+  private async look(did: string, check: Check): Promise<AccountStanding> {
     const standing = await fetchAccountStanding(this.deps, did);
     if (this.stopped) return standing;
     if (standing.kind === "unclear") {
@@ -768,8 +943,11 @@ export class AccountFollower {
       throw new Error(`no usable status from its PDS (${standing.detail})`);
     }
     if (standing.kind !== "active") return standing;
+    // A further pass of a look that has served the account's rows again:
+    // its deletes were asked about before that.
+    if (check.applied) return standing;
     try {
-      await this.settleDeletes(did);
+      await this.settleDeletes(did, check);
     } catch (err) {
       // One of the service's own accounts is never held back: `apply`
       // serves its rows whatever its PDS says.
@@ -809,16 +987,18 @@ export class AccountFollower {
     return held.sinceMs > 0 && this.now() - held.sinceMs >= RETURN_HOLD_MS;
   }
 
-  private async apply(did: string, standing: AccountStanding): Promise<void> {
+  /** Act on what the account's PDS said. `again` is a further pass of a
+   *  look that has already applied, and counted, an `active` answer. */
+  private async apply(did: string, standing: AccountStanding, again = false): Promise<void> {
     if (this.exempt.has(did)) {
-      await this.applyToOwnAccount(did, standing);
+      await this.applyToOwnAccount(did, standing, again);
       return;
     }
     if (standing.kind === "active") {
       this.lastLookAt.delete(did);
       const was = this.store.inactiveStatus(did);
       if (was === null) {
-        this.tick("active");
+        if (!again) this.tick("active");
         return;
       }
       const rows = await this.restore(did);
@@ -870,7 +1050,11 @@ export class AccountFollower {
   /** One of the service's own accounts. Its rows are never hidden and never
    *  removed on a PDS's word: an answer that would do either is an alarm
    *  for a person to look at. */
-  private async applyToOwnAccount(did: string, standing: AccountStanding): Promise<void> {
+  private async applyToOwnAccount(
+    did: string,
+    standing: AccountStanding,
+    again: boolean,
+  ): Promise<void> {
     const was = this.store.inactiveStatus(did);
     if (was !== null) {
       // Set aside before the account was exempt. Serve it again.
@@ -880,7 +1064,7 @@ export class AccountFollower {
       );
     }
     if (standing.kind === "active") {
-      this.tick("active");
+      if (!again) this.tick("active");
       return;
     }
     if (standing.kind === "unclear") {
@@ -899,24 +1083,56 @@ export class AccountFollower {
 
   /** Ask again about every delete remembered for this account. Called when
    *  its PDS has just said the account is active. Throws when the DID
-   *  document or the PDS cannot be asked right now; what was settled before
-   *  that stays settled, and the caller decides what becomes of the look. */
-  private async settleDeletes(did: string): Promise<void> {
+   *  document or the PDS could not be asked for one of them; what was
+   *  settled stays settled, and the caller decides what becomes of the
+   *  look. */
+  private async settleDeletes(did: string, check: Check): Promise<void> {
+    await this.settleEach(
+      (after) => this.store.unprovenDeletes(did, after),
+      (note) => this.settleDelete(note, check),
+    );
+  }
+
+  /** One pass over what is remembered for an account, a page at a time. A
+   *  proof request that cannot be made is passed over and the pass goes on:
+   *  otherwise one record whose proof keeps failing would keep every one
+   *  after it from ever being asked about. The pass ends early once
+   *  `UNANSWERED_PER_PASS` requests have failed, and throws at the end if
+   *  any did. With `budgetMs`, it also ends once it has taken that long,
+   *  with "out of time" if nothing failed. */
+  private async settleEach<T extends { uri: string }>(
+    page: (after: string) => T[],
+    settle: (note: T) => Promise<void>,
+    budgetMs = Number.POSITIVE_INFINITY,
+  ): Promise<"done" | "out of time"> {
+    const startedAt = this.now();
+    const failed: unknown[] = [];
     let after = "";
     for (;;) {
-      const page = this.store.unprovenDeletes(did, after);
-      if (page.length === 0) return;
-      for (const note of page) {
-        if (this.stopped) return;
-        await this.settleDelete(note);
+      const notes = page(after);
+      if (notes.length === 0) break;
+      for (const note of notes) {
+        if (this.stopped) return "done";
+        if (this.now() - startedAt >= budgetMs) {
+          if (failed.length > 0) throw unansweredProofs(failed);
+          return "out of time";
+        }
+        try {
+          await settle(note);
+        } catch (err) {
+          failed.push(err);
+          if (failed.length >= UNANSWERED_PER_PASS) throw unansweredProofs(failed);
+        }
         after = note.uri;
       }
     }
+    if (failed.length > 0) throw unansweredProofs(failed);
+    return "done";
   }
 
   /** One remembered delete. The row is removed on a signed proof that the
    *  path is empty and on nothing else. */
-  private async settleDelete(note: RecordPath & { uri: string }): Promise<void> {
+  private async settleDelete(note: RecordPath & { uri: string }, check: Check): Promise<void> {
     const path: RecordPath = { did: note.did, collection: note.collection, rkey: note.rkey };
     for (let attempt = 0; attempt < FRESH_PROOF_TRIES; attempt += 1) {
       // The intake and the write routes act on this row too, each on a
@@ -950,9 +1166,13 @@ export class AccountFollower {
         return;
       }
       // Active, and still no usable proof: none served, or one that does
-      // not verify. The row stays. Ask on a later look, a few times.
+      // not verify. The row stays. Ask on a later look, a few times. A look
+      // that is retried asks on every pass and counts once.
+      const counted = (check.counted ??= new Set());
+      if (counted.has(note.uri)) return;
+      counted.add(note.uri);
       const asked = this.store.unprovenDeleteAskedAgain(note.uri);
-      if (asked >= UNPROVEN_DELETE_ASKS) {
+      if (asked >= UNPROVEN_ASKS) {
         this.store.forgetUnprovenDelete(note.uri);
         this.counts.deletesGivenUp += 1;
         const why = outcome.kind === "rejected" ? outcome.reason : "its PDS serves no proof";
@@ -966,15 +1186,96 @@ export class AccountFollower {
     // next look at the account asks again.
   }
 
+  /** Ask what every path remembered for this account holds. Called when its
+   *  PDS has just said the account is active and its rows are served. Throws
+   *  when the DID document or the PDS could not be asked for one of them;
+   *  what was settled stays settled, and the look is tried again. "out of
+   *  time" when the pass used up its time with paths still to ask about. */
+  private async settleWrites(did: string, check: Check): Promise<"done" | "out of time"> {
+    const out = this.out;
+    if (!out) return "done";
+    return this.settleEach(
+      (after) => this.store.unprovenWrites(did, after),
+      (note) => this.settleWrite(note.uri, out, check),
+      WRITES_PASS_MS,
+    );
+  }
+
+  /** One remembered write. Whatever record the signed repo shows at its
+   *  path is sent on to be indexed, and nothing else is. */
+  private async settleWrite(uri: string, out: CocoreFirehose, check: Check): Promise<void> {
+    const turns = (check.turns ??= new Set());
+    // Asked about in an earlier pass of this look.
+    if (turns.has(uri)) return;
+    for (let attempt = 0; attempt < FRESH_PROOF_TRIES; attempt += 1) {
+      // Read again each time round: another hint for the path may have been
+      // heard, and a proof of the write in question removes the entry.
+      const note = this.store.unprovenWrite(uri);
+      if (note === null) return;
+      // As for a delete: whatever the intake or the write routes did to
+      // this row while the proof was on its way is at least as new.
+      const watch = this.store.watchRow(uri);
+      let outcome: PathOutcome;
+      try {
+        outcome = await fetchVerifiedRecordAt(this.proofDeps, note);
+        if (this.stopped) return;
+        if (watch.changed()) continue;
+      } finally {
+        watch.close();
+      }
+      turns.add(uri);
+      if (outcome.kind === "verified") {
+        // Settled before the record is sent on, and only if no hint for the
+        // path was heard while the proof was on its way: the write such a
+        // hint is about may be newer than the answer, and is asked about on
+        // the next look.
+        this.store.forgetUnprovenWrite(uri, note.heard);
+        this.counts.writesProven += 1;
+        this.log(
+          `accounts: ${uri} was reported written while its PDS served no proof; its repo proves what it holds now, and that is sent on like any proven record`,
+        );
+        // Through the same door as a record the intake has just proven, so
+        // whatever acts on a newly indexed record acts on this one.
+        await out.dispatch(outcome.record);
+        return;
+      }
+      if (outcome.kind === "absent") {
+        // The repo holds nothing at that path: the record was deleted
+        // since, or never written. There is nothing to index.
+        this.store.forgetUnprovenWrite(uri, note.heard);
+        return;
+      }
+      // Active, and still no usable proof: none served, or one that does
+      // not verify. Nothing is indexed. Ask on a later look, a few times.
+      const asked = this.store.unprovenWriteAskedAgain(uri);
+      if (asked >= UNPROVEN_ASKS) {
+        this.store.forgetUnprovenWrite(uri, note.heard);
+        this.counts.writesGivenUp += 1;
+        const why = outcome.kind === "rejected" ? outcome.reason : "its PDS serves no proof";
+        this.log(
+          `accounts: giving up on proving ${uri} written after asking ${asked} more times while its account was active (${why}); it is not indexed`,
+        );
+      }
+      return;
+    }
+    // The row kept changing under the answers. The write stays remembered,
+    // and the next look at the account asks again.
+    turns.add(uri);
+  }
+
   /** Bring an account's set-aside rows back and serve it again. */
   private restore(did: string): Promise<number> {
     return this.drain(
       (limit) => this.store.restoreRows(did, limit),
-      // The account is served again from here. Its receipts are listed for
-      // the settlement pipeline in the same step: a restored row keeps its
-      // indexed_at, so one that was never settled may sit outside the
-      // window the reconcile loop reads.
-      () => this.store.clearRepoInactive(did, true),
+      () => {
+        // The account is served again from here. Its receipts are listed
+        // for the settlement pipeline in the same step: a restored row keeps
+        // its indexed_at, so one that was never settled may sit outside the
+        // window the reconcile loop reads.
+        this.store.clearRepoInactive(did, true);
+        // And its PDS can be asked about its remembered writes from here.
+        this.store.unprovenWritesAskableFrom(did, this.now());
+      },
     );
   }
 

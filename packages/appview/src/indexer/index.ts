@@ -15,6 +15,7 @@
 
 import type { Firehose, IndexedRecord, RecordDeletion } from "@cocore/sdk";
 import { Store } from "../store.ts";
+import type { UnprovenWrite } from "./jetstream-intake.ts";
 import { validateIngest } from "./validate-ingest.ts";
 
 // Re-export the relay wire transport so consumers (e.g. the
@@ -53,9 +54,18 @@ export interface FirehoseEvent {
   record: unknown;
 }
 
+/** The longest record key the protocol allows, and far more than a CID as
+ *  text ever is. */
+const MAX_RKEY_CHARS = 512;
+const MAX_CID_CHARS = 128;
+
 export class Indexer {
   readonly store: Store;
   private unsubscribe: (() => void) | null = null;
+  /** Accounts already reported as having as many unproven writes remembered
+   *  as will be, so a run of them writes one line and not one each. Only an
+   *  account the index holds rows for can be in it. */
+  private fullOfUnprovenWrites = new Set<string>();
 
   constructor(store: Store) {
     this.store = store;
@@ -125,6 +135,41 @@ export class Indexer {
       return;
     }
     this.store.noteUnprovenDelete({ did: del.repo, collection: del.collection, rkey: del.rkey });
+  }
+
+  /** The index heard that a record was created or updated and could not
+   *  prove it: its author's PDS served no proof, or one that does not
+   *  verify, or could not be reached. Nothing is indexed, as nothing may be
+   *  without proof. The hint is remembered, so the proof is asked for again
+   *  when the account's PDS next says the account is active (see
+   *  account-status.ts): otherwise a record written just before its account
+   *  went inactive would never be indexed. Held to the same two checks as
+   *  `ingest` makes before it reads a record, and to the lengths a record
+   *  key and a CID can have: a hint is unauthenticated, and this is the one
+   *  place its words are stored without a proof. */
+  noteUnprovenWrite(write: UnprovenWrite): void {
+    if (!isCocoreCollection(write.collection)) return;
+    if (write.rkey.length > MAX_RKEY_CHARS || write.cid.length > MAX_CID_CHARS) return;
+    if (write.uri !== `at://${write.repo}/${write.collection}/${write.rkey}`) {
+      console.error(
+        `indexer: ignored unproven write of ${write.uri}: uri does not match its repo and key`,
+      );
+      return;
+    }
+    const kept = this.store.noteUnprovenWrite({
+      did: write.repo,
+      collection: write.collection,
+      rkey: write.rkey,
+      cid: write.cid,
+    });
+    if (kept === "noted") {
+      this.fullOfUnprovenWrites.delete(write.repo);
+    } else if (kept === "full" && !this.fullOfUnprovenWrites.has(write.repo)) {
+      this.fullOfUnprovenWrites.add(write.repo);
+      console.error(
+        `indexer: not remembering the unproven write of ${write.uri}, or any more of ${write.repo}: as many are remembered for that account as will be`,
+      );
+    }
   }
 
   /** Subscribe to a Firehose. The handlers are registered for every
