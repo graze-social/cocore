@@ -54,6 +54,11 @@ export interface FirehoseEvent {
   record: unknown;
 }
 
+/** The longest record key the protocol allows, and far more than a CID as
+ *  text ever is. */
+const MAX_RKEY_CHARS = 512;
+const MAX_CID_CHARS = 128;
+
 export class Indexer {
   readonly store: Store;
   private unsubscribe: (() => void) | null = null;
@@ -139,9 +144,12 @@ export class Indexer {
    *  when the account's PDS next says the account is active (see
    *  account-status.ts): otherwise a record written just before its account
    *  went inactive would never be indexed. Held to the same two checks as
-   *  `ingest` makes before it reads a record. */
+   *  `ingest` makes before it reads a record, and to the lengths a record
+   *  key and a CID can have: a hint is unauthenticated, and this is the one
+   *  place its words are stored without a proof. */
   noteUnprovenWrite(write: UnprovenWrite): void {
     if (!isCocoreCollection(write.collection)) return;
+    if (write.rkey.length > MAX_RKEY_CHARS || write.cid.length > MAX_CID_CHARS) return;
     if (write.uri !== `at://${write.repo}/${write.collection}/${write.rkey}`) {
       console.error(
         `indexer: ignored unproven write of ${write.uri}: uri does not match its repo and key`,

@@ -152,6 +152,8 @@ async function harness(repo: SignedRepo, opts: HarnessOpts = {}) {
     proofs: "served" as "served" | "refused" | "refused if absent" | "unreachable",
     /** Record keys whose proof cannot be asked for, whatever `proofs` is. */
     unreachableFor: new Set<string>(),
+    /** Record keys whose proof is not served, whatever `proofs` is. */
+    refusedFor: new Set<string>(),
     /** The key its DID document names. */
     signingKey: repo.signingKey,
     /** Holds back the proofs the follower asks for, once set. */
@@ -168,6 +170,7 @@ async function harness(repo: SignedRepo, opts: HarnessOpts = {}) {
         throw new Error("getRecord 503 from pds.example.com");
       }
       if (pds.status !== undefined || pds.proofs === "refused") return null;
+      if (pds.refusedFor.has(path.rkey)) return null;
       if (pds.proofs === "refused if absent" && !(await repo.cidAt(path.collection, path.rkey))) {
         return null;
       }
@@ -553,6 +556,82 @@ describe("a delete whose proof cannot be asked for, among others that can", () =
     expect(h.follower.getStats()).toMatchObject({ retried: 1, deletesProven: 1 });
     expect(h.store.getEvenIfSetAside(uriOf("f2"))).toBeNull();
     expect(h.remembered()).toEqual([uriOf("f1")]);
+    await h.close();
+  });
+
+  it("counts a delete its PDS would not prove once, however often the look is retried", async () => {
+    const { repo, h } = await withFriends(3, { retryDelaysMs: [5, 5, 5] });
+    for (const rkey of ["f1", "f2"]) await repo.remove(FRIEND, rkey);
+    h.pds.status = "deactivated";
+    for (const rkey of ["f1", "f2"]) await h.deleted(rkey);
+    await h.accountEvent();
+
+    // She is back. Her PDS cannot be asked about f1 and serves no proof of
+    // f2. The look is retried three times for f1.
+    h.pds.status = undefined;
+    h.pds.unreachableFor.add("f1");
+    h.pds.refusedFor.add("f2");
+    await h.accountEvent();
+    await vi.waitFor(() => expect(h.store.inactiveStatus(ALICE)).toBeNull());
+    await h.follower.idle();
+
+    // Four passes, and both were asked for in each: a row that is not
+    // proven gone comes back with the account. f2 was counted once.
+    expect(h.asked.follower).toBe(8);
+    const f2 = h.store.unprovenDeletes(ALICE).find((d) => d.rkey === "f2");
+    expect(f2?.asked).toBe(1);
+    expect(h.follower.getStats()).toMatchObject({ retried: 3, deletesGivenUp: 0 });
+
+    // The next look is another one, and counts again.
+    await h.accountEvent();
+    expect(h.store.unprovenDeletes(ALICE).find((d) => d.rkey === "f2")?.asked).toBe(2);
+    await h.close();
+  });
+
+  it("counts again when news about the account starts a new look during the wait", async () => {
+    const { repo, h } = await withFriends(3, { retryDelaysMs: [60_000] });
+    for (const rkey of ["f1", "f2"]) await repo.remove(FRIEND, rkey);
+    h.pds.status = "deactivated";
+    for (const rkey of ["f1", "f2"]) await h.deleted(rkey);
+    await h.accountEvent();
+    const counted = () => h.store.unprovenDeletes(ALICE).find((d) => d.rkey === "f2")?.asked;
+
+    h.pds.status = undefined;
+    h.pds.unreachableFor.add("f1");
+    h.pds.refusedFor.add("f2");
+    await h.accountEvent();
+    expect(counted()).toBe(1);
+    expect(h.follower.getStats()).toMatchObject({ retried: 1, pending: 1 });
+
+    await h.accountEvent();
+    expect(counted()).toBe(2);
+    await h.close();
+  });
+
+  it("removes on a retry a row its PDS would not prove gone on the pass before", async () => {
+    const { repo, h } = await withFriends(3, { retryDelaysMs: [60] });
+    for (const rkey of ["f1", "f2"]) await repo.remove(FRIEND, rkey);
+    h.pds.status = "deactivated";
+    for (const rkey of ["f1", "f2"]) await h.deleted(rkey);
+    await h.accountEvent();
+
+    h.pds.status = undefined;
+    h.pds.unreachableFor.add("f1");
+    h.pds.refusedFor.add("f2");
+    await h.accountEvent();
+    expect(h.store.inactiveStatus(ALICE)).toBe("returning");
+
+    // By the retry her PDS answers for both.
+    h.pds.unreachableFor.clear();
+    h.pds.refusedFor.clear();
+    await vi.waitFor(() => expect(h.store.inactiveStatus(ALICE)).toBeNull());
+    await h.follower.idle();
+
+    expect(h.store.get(uriOf("f1"))).toBeNull();
+    expect(h.store.get(uriOf("f2"))).toBeNull();
+    expect(h.store.get(uriOf("f3"))).not.toBeNull();
+    expect(h.remembered()).toEqual([]);
+    expect(h.follower.getStats()).toMatchObject({ deletesProven: 2, restored: 1 });
     await h.close();
   });
 

@@ -16,7 +16,14 @@
 // of dropping. Those tests drive the intake through a fake socket.
 
 import { Secp256k1Keypair } from "@atproto/crypto";
-import { MemoryBlockstore, Repo, WriteOpAction, getRecords } from "@atproto/repo";
+import {
+  MemoryBlockstore,
+  Repo,
+  WriteOpAction,
+  blocksToCarFile,
+  getRecords,
+  readCarWithRoot,
+} from "@atproto/repo";
 import { Firehose, type IndexedRecord, type RecordDeletion } from "@cocore/sdk";
 import { describe, expect, it, vi } from "vitest";
 
@@ -28,6 +35,7 @@ import {
   buildSubscribeUrl,
   fetchVerifiedDeletion,
   fetchVerifiedRecord,
+  fetchVerifiedRecordAt,
   isPublicHttpsOrigin,
   parseJetstreamEvent,
   type IntakeDeps,
@@ -76,8 +84,14 @@ async function makeRepo(did = DID) {
     if (!cid) throw new Error(`no record at ${rkey}`);
     return cid.toString();
   };
-  const proof = (rkey: string) =>
-    collect(getRecords(storage, repo.cid, [{ collection: RECEIPT, rkey }]));
+  const proof = (...rkeys: string[]) =>
+    collect(
+      getRecords(
+        storage,
+        repo.cid,
+        rkeys.map((rkey) => ({ collection: RECEIPT, rkey })),
+      ),
+    );
   const update = async (rkey: string, record: Record<string, unknown>) => {
     repo = await repo.applyWrites(
       { action: WriteOpAction.Update, collection: RECEIPT, rkey, record },
@@ -344,6 +358,164 @@ describe("fetchVerifiedDeletion", () => {
     });
 
     await expect(fetchVerifiedDeletion(deps, PATH)).rejects.toThrow("503");
+  });
+});
+
+describe("fetchVerifiedRecordAt", () => {
+  const PATH = { did: DID, collection: RECEIPT, rkey: "r1" };
+
+  it("reads the record the author's signed repo holds at the path, and its CID", async () => {
+    const repo = await makeRepo();
+    const deps = depsFor(repo.signingKey, () => repo.proof("r1"));
+
+    const outcome = await fetchVerifiedRecordAt(deps, PATH);
+
+    expect(outcome.kind).toBe("verified");
+    if (outcome.kind !== "verified") return;
+    expect(outcome.record).toMatchObject({
+      uri: `at://${DID}/${RECEIPT}/r1`,
+      cid: await repo.cidOf("r1"),
+      collection: RECEIPT,
+      repo: DID,
+      rkey: "r1",
+    });
+    // Decoded as a hinted record is: bytes come back as bytes.
+    const body = outcome.record.body as typeof repo.body;
+    expect(body.tokens).toEqual({ in: 3, out: 5 });
+    expect([...body.sig]).toEqual([1, 2, 3, 4]);
+    expect(deps.resolves).toEqual([false]);
+  });
+
+  it("reads what the path holds now, whatever was there before", async () => {
+    const repo = await makeRepo();
+    const before = await repo.cidOf("r1");
+    await repo.update("r1", { ...repo.body, model: "changed" });
+    const deps = depsFor(repo.signingKey, () => repo.proof("r1"));
+
+    const outcome = await fetchVerifiedRecordAt(deps, PATH);
+
+    expect(outcome.kind).toBe("verified");
+    if (outcome.kind !== "verified") return;
+    expect(outcome.record.cid).toBe(await repo.cidOf("r1"));
+    expect(outcome.record.cid).not.toBe(before);
+    expect((outcome.record.body as typeof repo.body).model).toBe("changed");
+  });
+
+  it("takes the record at the path, not another record the proof also carries", async () => {
+    const repo = await makeRepo();
+    await repo.create("r2", { ...repo.body, model: "the other one" });
+    // One CAR that proves both paths: both record blocks are in it.
+    const deps = depsFor(repo.signingKey, () => repo.proof("r2", "r1"));
+
+    const first = await fetchVerifiedRecordAt(deps, PATH);
+    const second = await fetchVerifiedRecordAt(deps, { ...PATH, rkey: "r2" });
+
+    expect(first.kind === "verified" && (first.record.body as typeof repo.body).model).toBe("stub");
+    expect(first.kind === "verified" && first.record.cid).toBe(await repo.cidOf("r1"));
+    expect(second.kind === "verified" && second.record.cid).toBe(await repo.cidOf("r2"));
+    expect(second.kind === "verified" && (second.record.body as typeof repo.body).model).toBe(
+      "the other one",
+    );
+  });
+
+  it("says the path is empty when the signed repo holds nothing there", async () => {
+    const repo = await makeRepo();
+    await repo.create("r2", { ...repo.body, model: "the other one" });
+    await repo.remove("r1");
+    // The other record's block is in the proof. It is not at this path.
+    const deps = depsFor(repo.signingKey, () => repo.proof("r1", "r2"));
+
+    expect(await fetchVerifiedRecordAt(deps, PATH)).toEqual({ kind: "absent" });
+  });
+
+  it("learns nothing when the PDS serves no proof", async () => {
+    const repo = await makeRepo();
+    const deps = depsFor(repo.signingKey, async () => null);
+
+    expect(await fetchVerifiedRecordAt(deps, PATH)).toEqual({ kind: "unproven" });
+  });
+
+  it("rejects a proof that says what the path holds and does not carry it", async () => {
+    const repo = await makeRepo();
+    const deps = depsFor(repo.signingKey, async () => {
+      // The signed commit and its tree, without the record's own block.
+      const { root, blocks } = await readCarWithRoot(await repo.proof("r1"));
+      const held = await repo.cidOf("r1");
+      const record = blocks.entries().find((entry) => entry.cid.toString() === held);
+      if (!record) throw new Error("the proof carries no record block");
+      blocks.delete(record.cid);
+      return blocksToCarFile(root, blocks);
+    });
+
+    const outcome = await fetchVerifiedRecordAt(deps, PATH);
+
+    // A proof that cannot be checked is a bad proof, not a passing failure
+    // to be retried for as long as the PDS serves it.
+    expect(outcome.kind).toBe("rejected");
+    expect(deps.resolves).toEqual([false, true]);
+  });
+
+  it("rejects a proof signed by a key that is not in the author's DID document", async () => {
+    const repo = await makeRepo();
+    const stranger = await Secp256k1Keypair.create();
+    const deps = depsFor(stranger.did(), () => repo.proof("r1"));
+
+    const outcome = await fetchVerifiedRecordAt(deps, PATH);
+
+    expect(outcome.kind).toBe("rejected");
+    // It re-resolved the DID document once before giving up.
+    expect(deps.resolves).toEqual([false, true]);
+  });
+
+  it("reads the record once a forced re-resolve returns the rotated key", async () => {
+    const repo = await makeRepo();
+    const stale = await Secp256k1Keypair.create();
+    const deps = depsFor(repo.signingKey, () => repo.proof("r1"));
+    deps.resolveIdentity = async (_did, forceRefresh) => {
+      deps.resolves.push(forceRefresh === true);
+      return { pds: PDS, signingKey: forceRefresh ? repo.signingKey : stale.did() };
+    };
+
+    const outcome = await fetchVerifiedRecordAt(deps, PATH);
+
+    expect(outcome.kind).toBe("verified");
+    expect(deps.resolves).toEqual([false, true]);
+  });
+
+  it("rejects a validly signed proof from someone else's repo", async () => {
+    const attacker = await makeRepo("did:plc:attacker000000000000000000");
+    const deps = depsFor(attacker.signingKey, () => attacker.proof("r1"));
+
+    expect((await fetchVerifiedRecordAt(deps, PATH)).kind).toBe("rejected");
+  });
+
+  it("rejects a proof of an empty path from someone else's repo, or signed by a stranger", async () => {
+    const attacker = await makeRepo("did:plc:attacker000000000000000000");
+    await attacker.remove("r1");
+    const theirs = depsFor(attacker.signingKey, () => attacker.proof("r1"));
+    const repo = await makeRepo();
+    await repo.remove("r1");
+    const stranger = await Secp256k1Keypair.create();
+    const unsigned = depsFor(stranger.did(), () => repo.proof("r1"));
+
+    expect((await fetchVerifiedRecordAt(theirs, PATH)).kind).toBe("rejected");
+    expect((await fetchVerifiedRecordAt(unsigned, PATH)).kind).toBe("rejected");
+  });
+
+  it("rejects bytes that are not a CAR at all", async () => {
+    const repo = await makeRepo();
+    const deps = depsFor(repo.signingKey, async () => new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7]));
+
+    expect((await fetchVerifiedRecordAt(deps, PATH)).kind).toBe("rejected");
+  });
+
+  it("throws on a transient failure so the caller can retry", async () => {
+    const repo = await makeRepo();
+    const deps = depsFor(repo.signingKey, async () => {
+      throw new Error("getRecord 503 from pds.example.com");
+    });
+
+    await expect(fetchVerifiedRecordAt(deps, PATH)).rejects.toThrow("503");
   });
 });
 

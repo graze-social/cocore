@@ -2,12 +2,13 @@
 //
 // A record is indexed only on a signed proof that its repo holds it. When
 // the author's PDS serves no such proof, nothing is indexed and the store
-// remembers the hint, so the proof can be asked for again (the asking is the
-// account follower's: indexer/account-status.unproven-writes.test.ts). These
-// tests are about what the list holds and when an entry leaves it. Unlike
-// the list of deletes there is no row to tie an entry to, so what bounds it
-// is tested here: it takes hints only for accounts the index holds rows for,
-// and only so many per account.
+// remembers the path, so what it holds can be asked for again (the asking is
+// the account follower's: indexer/account-status.unproven-writes.test.ts).
+// These tests are about what the list holds and when an entry leaves it.
+// Unlike the list of deletes there is no row to tie an entry to, so what
+// bounds it is tested here: it takes paths only for accounts the index holds
+// rows for, only so many per account, and for a served account only for so
+// long.
 
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -40,8 +41,8 @@ function put(
 }
 
 /** The index hears of a write of ALICE's (or `did`'s) it cannot prove. */
-function hear(store: Store, rkey: string, cid = `cid-${rkey}`, did = ALICE) {
-  return store.noteUnprovenWrite({ did, collection: FRIEND, rkey, cid });
+function hear(store: Store, rkey: string, cid = `cid-${rkey}`, did = ALICE, nowMs?: number) {
+  return store.noteUnprovenWrite({ did, collection: FRIEND, rkey, cid }, nowMs);
 }
 
 const listed = (store: Store, did = ALICE) =>
@@ -134,17 +135,22 @@ describe("Store.noteUnprovenWrite", () => {
     store.db.close();
   });
 
-  it("tells a proof that is on its way for that path that something newer was heard of", () => {
+  it("leaves a proof that is on its way for that path alone: nothing was written", () => {
     const store = withAlice();
     const watch = store.watchRow(uriOf(ALICE, FRIEND, "f1"));
-    const other = store.watchRow(uriOf(ALICE, FRIEND, "f2"));
 
     hear(store, "f1");
+    hear(store, "f1", "cid-newer");
+    // Nor for an account it remembers nothing for.
+    const stranger = store.watchRow(uriOf(BOB, FRIEND, "f1"));
+    hear(store, "f1", "cid-f1", BOB);
 
-    expect(watch.changed()).toBe(true);
-    expect(other.changed()).toBe(false);
+    // A good proof of the record, already fetched by a write route, is
+    // still applied.
+    expect(watch.changed()).toBe(false);
+    expect(stranger.changed()).toBe(false);
     watch.close();
-    other.close();
+    stranger.close();
     store.db.close();
   });
 
@@ -164,21 +170,29 @@ describe("Store.noteUnprovenWrite", () => {
     store.db.close();
   });
 
-  it("names the accounts that have an entry, each once", () => {
+  it("names the accounts that have an entry and no served row, each once", () => {
     const store = withAlice();
     put(store, BOB, PROFILE, "self");
     put(store, CAROL, PROFILE, "self");
     hear(store, "f1");
     hear(store, "f2");
+    hear(store, "f1", "cid-f1", BOB);
     hear(store, "f1", "cid-f1", CAROL);
+    // ALICE and BOB have rows that are served: a sweep asks about them.
+    expect(store.unservedReposWithUnprovenWrites()).toEqual([]);
 
-    expect(store.unprovenWriteRepos()).toEqual([ALICE, CAROL]);
+    // ALICE's last row goes, and CAROL's are set aside.
+    store.delete(uriOf(ALICE, PROFILE, "self"));
+    store.markRepoInactive(CAROL, "deactivated");
+    while (store.setAsideRows(CAROL, 100) > 0);
+
+    expect(store.unservedReposWithUnprovenWrites()).toEqual([ALICE, CAROL]);
     store.db.close();
   });
 });
 
 describe("a remembered write is forgotten", () => {
-  it("when a write at its path is proven and indexed", () => {
+  it("when the write it names is proven and indexed", () => {
     const store = withAlice();
     hear(store, "f1", "cid-a");
 
@@ -188,7 +202,18 @@ describe("a remembered write is forgotten", () => {
     store.db.close();
   });
 
-  it("when a write at its path is proven for an account whose rows are set aside", () => {
+  it("but not when a write of another CID is: the proof of that one may be the older", () => {
+    const store = withAlice();
+    hear(store, "f1", "cid-b");
+
+    put(store, ALICE, FRIEND, "f1", {}, "cid-a");
+
+    // The path is still read again, and the repo says which it holds.
+    expect(listed(store)).toEqual(["f1 cid-b 0"]);
+    store.db.close();
+  });
+
+  it("when the write it names is proven for an account whose rows are set aside", () => {
     const store = withAlice();
     store.markRepoInactive(ALICE, "suspended");
     while (store.setAsideRows(ALICE, 100) > 0);
@@ -213,7 +238,7 @@ describe("a remembered write is forgotten", () => {
     store.db.close();
   });
 
-  it("when a delete at its path is proven, row or no row", () => {
+  it("but not when a delete at its path is proven: the proof of absence may be the older", () => {
     const store = withAlice();
     hear(store, "f1");
     put(store, ALICE, FRIEND, "f2", {}, "cid-old");
@@ -222,18 +247,28 @@ describe("a remembered write is forgotten", () => {
     expect(store.delete(uriOf(ALICE, FRIEND, "f1"))).toBe(false);
     expect(store.delete(uriOf(ALICE, FRIEND, "f2"))).toBe(true);
 
-    expect(listed(store)).toEqual([]);
+    expect(listed(store)).toEqual(["f1 cid-f1 0", "f2 cid-new 0"]);
     store.db.close();
   });
 
-  it("when asked to, and with a CID only while that is the CID remembered", () => {
+  it("when asked to, and with a count only if no hint for the path was heard since", () => {
     const store = withAlice();
     const uri = uriOf(ALICE, FRIEND, "f1");
-    hear(store, "f1", "cid-b");
+    hear(store, "f1", "cid-a");
+    const read = store.unprovenWrite(uri)!;
+    expect(read.heard).toBe(0);
 
-    store.forgetUnprovenWrite(uri, "cid-a");
+    // The same hint is heard again: the same bytes, written once more.
+    hear(store, "f1", "cid-a");
+    store.forgetUnprovenWrite(uri, read.heard);
+    expect(listed(store)).toEqual(["f1 cid-a 0"]);
+    // Another write of the path counts as heard too.
+    const again = store.unprovenWrite(uri)!;
+    hear(store, "f1", "cid-b");
+    store.forgetUnprovenWrite(uri, again.heard);
     expect(listed(store)).toEqual(["f1 cid-b 0"]);
-    store.forgetUnprovenWrite(uri, "cid-b");
+
+    store.forgetUnprovenWrite(uri, store.unprovenWrite(uri)!.heard);
     expect(listed(store)).toEqual([]);
 
     hear(store, "f1", "cid-c");
@@ -301,8 +336,12 @@ describe("a remembered write stays", () => {
     // No rows, and still something to ask its PDS about.
     expect(store.nextServedRepo("")).toBeNull();
     expect(store.tracksRepo(ALICE)).toBe(true);
-    // Nothing new is taken for it, though: it holds no rows now.
+    // No new path is taken for it, though: it holds no rows now.
     expect(hear(store, "f2")).toBe("unknown account");
+    // Another hint for the path that is remembered still brings it up to
+    // date.
+    expect(hear(store, "f1", "cid-newer")).toBe("noted");
+    expect(listed(store)).toEqual(["f1 cid-newer 0"]);
     store.forgetUnprovenWrite(uriOf(ALICE, FRIEND, "f1"));
     expect(store.tracksRepo(ALICE)).toBe(false);
     store.db.close();
@@ -319,5 +358,58 @@ describe("a remembered write stays", () => {
     const after = new Store(path);
     expect(listed(after)).toEqual(["f1 cid-a 1"]);
     after.db.close();
+  });
+});
+
+describe("how long a write stays remembered", () => {
+  const DAY = 24 * 60 * 60 * 1000;
+  const T = Date.UTC(2026, 11, 1);
+
+  it("is counted from when it was heard of, and a served account's old ones go", () => {
+    const store = withAlice();
+    hear(store, "old", "cid-old", ALICE, T);
+    hear(store, "new", "cid-new", ALICE, T + 3 * DAY);
+
+    expect(store.dropStaleUnprovenWrites(T)).toBe(0);
+    expect(store.dropStaleUnprovenWrites(T + DAY)).toBe(1);
+
+    expect(listed(store)).toEqual(["new cid-new 0"]);
+    store.db.close();
+  });
+
+  it("is not counted again when the same hint is heard again, and is when another is", () => {
+    const store = withAlice();
+    hear(store, "f1", "cid-a", ALICE, T);
+    hear(store, "f2", "cid-a", ALICE, T);
+    // A replay of the same hint, and a new write of the other record.
+    hear(store, "f1", "cid-a", ALICE, T + 5 * DAY);
+    hear(store, "f2", "cid-b", ALICE, T + 5 * DAY);
+
+    expect(store.dropStaleUnprovenWrites(T + DAY)).toBe(1);
+
+    expect(listed(store)).toEqual(["f2 cid-b 0"]);
+    store.db.close();
+  });
+
+  it("does not run out for an account whose rows are set aside, and starts when they return", () => {
+    const store = withAlice();
+    put(store, BOB, PROFILE, "self");
+    hear(store, "f1", "cid-f1", ALICE, T);
+    hear(store, "f1", "cid-f1", BOB, T);
+    store.markRepoInactive(ALICE, "deactivated");
+    while (store.setAsideRows(ALICE, 100) > 0);
+
+    // A year on. BOB's is long stale. ALICE's has waited for her return.
+    expect(store.dropStaleUnprovenWrites(T + 365 * DAY)).toBe(1);
+    expect(listed(store)).toEqual(["f1 cid-f1 0"]);
+    expect(listed(store, BOB)).toEqual([]);
+
+    // She is back, and her PDS can be asked from now.
+    while (store.restoreRows(ALICE, 100) > 0);
+    store.clearRepoInactive(ALICE, true);
+    store.unprovenWritesAskableFrom(ALICE, T + 365 * DAY);
+    expect(store.dropStaleUnprovenWrites(T + 365 * DAY)).toBe(0);
+    expect(store.dropStaleUnprovenWrites(T + 366 * DAY)).toBe(1);
+    store.db.close();
   });
 });
