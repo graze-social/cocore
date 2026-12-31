@@ -146,6 +146,22 @@ gap. The cursor never moves past a record that is still being verified, and a
 reconnect rewinds five seconds, so a restart or a slow PDS replays records
 rather than dropping them.
 
+A replayed event is not asked about a second time. For each record the
+intake remembers the last event it settled (for up to 2,000 records, the
+oldest forgotten first) and skips an event identical to that one. Only that
+one: a record that is changed and then changed back has the CID it had
+before, so an event that matches an older one is a new write, and is asked
+about. Two things follow:
+
+- A rewind that reaches back over two events for one record asks about both
+  again. The older one indexes nothing, because the repo no longer holds
+  that version, and is counted under `jetstream.superseded`. The newer one
+  is indexed again, which changes nothing.
+- An event the repo contradicted is not remembered (a write whose CID the
+  path does not hold, a delete of a record that is there). It is asked about
+  again each time it is heard, and indexes or removes nothing until the repo
+  agrees with it.
+
 ## Accounts
 
 Both transports also carry account events: an account was deleted, taken

@@ -1012,6 +1012,195 @@ describe("JetstreamIntake", () => {
     await h.intake.stop();
   });
 
+  // A hint is remembered once it is settled, so that a reconnect's replay of
+  // it is not fetched twice. The next tests are about a hint that is
+  // identical to one heard before and is not a replay of it: skipped, it
+  // would leave the index on something its repo no longer holds, with no
+  // later event to put that right.
+
+  /** What an index fed by this firehose holds: for each record, the CID
+   *  last indexed, until the record is removed. */
+  function indexFedBy(out: Firehose): Map<string, string> {
+    const held = new Map<string, string>();
+    out.on(null, async (rec) => {
+      held.set(rec.uri, rec.cid);
+    });
+    out.onDelete(null, async (del) => {
+      held.delete(del.uri);
+    });
+    return held;
+  }
+
+  it("indexes a record that is changed and then changed back to the bytes it had", async () => {
+    // The same bytes have the same CID, so the third write's hint is
+    // identical to the first's, and nothing was deleted in between. The
+    // index holds the second version by then and has to go back.
+    const h = await harness();
+    const index = indexFedBy(h.out);
+    const first = h.hint.cid;
+    h.push(commitFrame(h.hint, T0 + 100));
+    await h.intake.idle();
+    expect(index.get(URI)).toBe(first);
+
+    await h.repo.update("r1", { ...h.repo.body, model: "changed" });
+    const second = await h.repo.cidOf("r1");
+    h.push(commitFrame({ ...h.hint, cid: second }, T0 + 200, "update"));
+    await h.intake.idle();
+    expect(index.get(URI)).toBe(second);
+
+    await h.repo.update("r1", h.repo.body);
+    expect(await h.repo.cidOf("r1")).toBe(first);
+    h.push(commitFrame(h.hint, T0 + 300, "update"));
+    await h.intake.idle();
+
+    expect(index.get(URI)).toBe(first);
+    expect(h.dispatched.map((r) => r.cid)).toEqual([first, second, first]);
+    await h.intake.stop();
+  });
+
+  it("indexes a change back that is heard while the change before it is still being verified", async () => {
+    // Why a remembered hint is forgotten when another hint for its record
+    // arrives, not when that one settles. The second version's answer is on
+    // its way when the record goes back to the first. If the first were
+    // still remembered, the third hint would be skipped, the second
+    // version's answer would land, and the index would stay on it.
+    const h = await harness();
+    const index = indexFedBy(h.out);
+    const first = h.hint.cid;
+    h.push(commitFrame(h.hint, T0 + 100));
+    await h.intake.idle();
+
+    await h.repo.update("r1", { ...h.repo.body, model: "changed" });
+    const second = await h.repo.cidOf("r1");
+    const real = h.deps.fetchRecordProof;
+    const asked = gate();
+    const answer = gate();
+    let calls = 0;
+    h.deps.fetchRecordProof = async (pds, path) => {
+      calls += 1;
+      if (calls > 1) return real(pds, path);
+      // The PDS reads the repo now; its answer is slow to arrive.
+      const proof = await real(pds, path);
+      asked.open();
+      await answer.opened;
+      return proof;
+    };
+    h.push(commitFrame({ ...h.hint, cid: second }, T0 + 200, "update"));
+    await asked.opened;
+    await h.repo.update("r1", h.repo.body);
+    h.push(commitFrame(h.hint, T0 + 300, "update"));
+    answer.open();
+
+    await waitFor(() => h.intake.getStats().pending === 0);
+    expect(h.dispatched.map((r) => r.cid)).toEqual([first, second, first]);
+    expect(index.get(URI)).toBe(first);
+    await h.intake.stop();
+    expect(h.cursors.at(-1)).toBe(T0 + 300);
+  });
+
+  it("asks again about both writes of a record when a reconnect replays both, and ends on what the repo holds", async () => {
+    // One hint is remembered for each record: the newest. A rewind that
+    // reaches back past it replays the older write too, which is then the
+    // newest thing heard and is not known to be a replay. So both are asked
+    // about again. That costs two requests and cannot put the index back:
+    // the repo no longer holds the older version, so its hint indexes
+    // nothing.
+    const h = await harness();
+    const index = indexFedBy(h.out);
+    const first = h.hint.cid;
+    h.push(commitFrame(h.hint, T0 + 100));
+    await h.intake.idle();
+    await h.repo.update("r1", { ...h.repo.body, model: "changed" });
+    const second = await h.repo.cidOf("r1");
+    const update = commitFrame({ ...h.hint, cid: second }, T0 + 200, "update");
+    h.push(update);
+    await h.intake.idle();
+    expect(h.deps.fetches).toBe(2);
+
+    // A rewind that reaches the newer write only: nothing is asked.
+    h.push(update);
+    await h.intake.idle();
+    expect(h.deps.fetches).toBe(2);
+
+    // A rewind that reaches both.
+    h.push(commitFrame(h.hint, T0 + 100));
+    h.push(update);
+    await h.intake.idle();
+
+    expect(h.deps.fetches).toBe(4);
+    expect(h.skipped).toEqual([`superseded ${URI}`]);
+    expect(h.dispatched.map((r) => r.cid)).toEqual([first, second, second]);
+    expect(index.get(URI)).toBe(second);
+
+    // And the newer write is the one remembered again.
+    h.push(update);
+    await h.intake.idle();
+    expect(h.deps.fetches).toBe(4);
+    await h.intake.stop();
+  });
+
+  it("acts on a real delete after a delete hint the author's repo contradicted", async () => {
+    // The first delete hint is false: the record is in the signed repo, so
+    // nothing is removed. No write follows it. The real delete then carries
+    // the same key, and must not be taken for a replay of the false one.
+    const h = await harness();
+    const index = indexFedBy(h.out);
+    h.push(commitFrame(h.hint, T0 + 100));
+    await h.intake.idle();
+    h.push(commitFrame(h.hint, T0 + 200, "delete"));
+    await h.intake.idle();
+    expect(h.intake.getStats()).toMatchObject({ deleted: 0, superseded: 1 });
+    expect(index.get(URI)).toBe(h.hint.cid);
+
+    await h.repo.remove("r1");
+    h.push(commitFrame(h.hint, T0 + 300, "delete"));
+    await h.intake.idle();
+
+    expect(h.deleted).toEqual([DELETION]);
+    expect(index.has(URI)).toBe(false);
+    await h.intake.stop();
+  });
+
+  it("indexes a write whose hint the author's repo contradicted the first time", async () => {
+    // A hint for a version the repo has already replaced indexes nothing.
+    // The repo then goes back to that version, and the hint for the version
+    // in between was never heard. The same hint arrives again, and this time
+    // it is true.
+    const h = await harness();
+    const index = indexFedBy(h.out);
+    const first = h.hint.cid;
+    await h.repo.update("r1", { ...h.repo.body, model: "changed" });
+    h.push(commitFrame(h.hint, T0 + 100));
+    await h.intake.idle();
+    expect(h.intake.getStats()).toMatchObject({ verified: 0, superseded: 1 });
+    expect(index.has(URI)).toBe(false);
+
+    await h.repo.update("r1", h.repo.body);
+    h.push(commitFrame(h.hint, T0 + 300, "update"));
+    await h.intake.idle();
+
+    expect(index.get(URI)).toBe(first);
+    await h.intake.stop();
+  });
+
+  it("asks again about a replayed hint the author's repo contradicted, and still changes nothing", async () => {
+    // What not remembering a contradicted hint costs: one more request each
+    // time it is replayed.
+    const h = await harness();
+    const index = indexFedBy(h.out);
+    h.push(commitFrame(h.hint, T0 + 100));
+    await h.intake.idle();
+    h.push(commitFrame(h.hint, T0 + 200, "delete"));
+    await h.intake.idle();
+    h.push(commitFrame(h.hint, T0 + 200, "delete"));
+    await h.intake.idle();
+
+    expect(h.deps.fetches).toBe(3);
+    expect(h.deleted).toHaveLength(0);
+    expect(index.get(URI)).toBe(h.hint.cid);
+    await h.intake.stop();
+  });
+
   it("reconnects to the next instance, resuming from the safe cursor", async () => {
     const h = await harness();
     h.push(JSON.stringify({ did: DID, time_us: T0 + 7_000_000, kind: "identity" }));
